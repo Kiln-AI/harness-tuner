@@ -702,3 +702,15 @@ async def test_a_critical_pass_that_falls_to_a_plain_fail_is_worse():
     (row,) = (await _run(ctx, _item())).repeat.rows
     assert (row.changed, row.improved, row.worsened) == (1, 0, 1)
     assert (row.stored_score, row.repeat_score) == (1.0, 0.5)
+
+
+async def test_a_repeat_is_never_a_failed_arm_of_an_idea():
+    # The three-failures rule counts experiment records; a repeat writes
+    # none, whether it runs, is refused or fails.
+    ctx = _ctx()
+    _clone_rows(ctx, STORED)
+    assert (await _run(ctx, _item())).status == "completed"
+    assert (await _run(ctx, _item("rc_missing", "w2-2"))).status == "failed_infra"
+    assert (await _run(ctx, _item("rc_arm", "w2-3"))).status == "failed_infra"
+    assert ctx.kiln.memory_posts == []
+    assert await ctx.memory.rejected_ideas() == []

@@ -139,7 +139,10 @@ with the screening table).
 config id; `should_wrap_up`, code's judgment that this is the last wave (the time limit
 has passed, or the budget fits one more wave only) rather than the clock;
 `eval_sizes`, the count of train rows a comparison can actually pair per eval;
-`lever_attempts`, issue → technique → arms opened; `max_concurrent_agents` and
+`lever_attempts`, issue → technique → arms opened; `rejected_ideas`, each
+idea that failed on an issue over every run on the task, with its count,
+and `dropped: true` for an idea that failed three times on that issue and
+never won (code writes a `dropped_idea` record for it); `max_concurrent_agents` and
 `lever_costs`, so the plan is sized to what can run at once; `probe_results`,
 every probe answered so far this run, newest last; `prior_rejected_summary`,
 the one thing carried in context across waves; `phase` (`plan`, `replan` or
@@ -157,13 +160,22 @@ The screening fields — `screening_results` (this round's table),
 ones. `default_stop_rules`, `residual_misses` and `measurement_prices` are
 what the measurement engine needs to price and stop a candidate, and
 `baseline_cost` is the baseline's cost per run under `cost`.
+`graded_predictions` lists this run's arms with their `target_items` and
+`at_risk_items` graded on train rows, the passing items each arm broke, and
+the fix check (`predictions.py`).
 It also gets `train_detectability` — per active (eval,
 score), the baseline's train items with room to improve and the fewest wins
 a significant result needs — and, with `--noise-check`, `train_noise`, and
 `train_repeats`, the rows of this run's `repeat` items. All are train-only
 ([architecture.md](architecture.md) sections 5.1, 5.2 and 5.3).
+`label_spreads` are, on a classifier task, the labels that the present
+baseline gave on the train items beside the labels that the items expect,
+one row for each label field, with a `collapsed` flag
+([architecture.md](architecture.md) section 7.4). It is empty on a task that
+is not a classifier, and `label_spread_note` says why.
 `detections` are the facts that the smell detectors in code found in the
-present baseline's harness (the `baseline_review` section below): each names a
+present baseline's harness, or in the counts of its stored train runs (the
+`baseline_review` section below): each names a
 smell document and states a number and the reference it was compared with,
 never a verdict. Each also carries the baseline reviewer's reading of it
 (`reviewer_holds` and `reviewer_note`), matched by smell and detector on the
@@ -175,7 +187,11 @@ and the skill tell the planner to give each fix arm an eval that exists,
 and to plan no item that builds an eval.
 
 Everything else it reads for itself: issues, dead ends, experiment verdicts and
-open constraints, plus the baseline run config's own artifact. The issues
+open constraints, plus the baseline run config's own artifact. For each
+eval it plans against, it reads the baseline's failure cards
+(`get_failure_cards`): for each failing train item, the input, the output,
+what was expected, a matching success, and the step that lost it and the
+kind of failure when a reader left a note. The issues
 include the `smell` issues that code wrote from the baseline reviewer's
 findings; each names its smell and the run config it was found in (the
 `audited_rc_<rc>` tag), and is bound to no eval.
@@ -183,7 +199,10 @@ findings; each names its smell and the run config it was found in (the
 **Must return** `BatchPlan` — `items`, a `rejected_summary` that carries
 repeat-deferral counts forward, `open_questions`, and optionally `probe_phase`,
 `screen` (a screening round instead of a wave: no items, a list of variants
-code measures on the screening subset) or `loop_exit`. Two validators hold shapes the schema alone would not:
+code measures on the screening subset) or `loop_exit`. With any of them
+it may return `failure_notes`: the kind of failure and the step that lost
+it, for each failing baseline item whose trace it read; code puts them on
+the next planner's cards. Two validators hold shapes the schema alone would not:
 `loop_exit` and `items` are mutually exclusive, because the loop honours
 `loop_exit` by terminating *instead of* running the wave; and a probe-phase
 plan carries probes only.
@@ -259,12 +278,14 @@ structural rather than a rule.
 
 It is dispatched a second time for the same item in one case only: the
 generality review found a leak, the judge-copy check found
-eval text in the build's prompt, skills or code tools, or, with
+eval text in the build's prompt, skills or code tools, the build added more
+harness text than the growth limit allows, or, with
 `--reference-check refuse`, the reference check found a skill or a tool that
 the build names but does not attach. Then `RcBuildInput`
 also carries `rejected_rc_id` and `generality_findings`,
-`judge_copy_findings` and/or `reference_findings`, and the agent builds the
-item again without the flagged text, with each rule in its own words.
+`judge_copy_findings`, `growth_findings` and/or `reference_findings`, and the
+agent builds the item again without the flagged text, with each rule in its
+own words.
 
 **Skill:** `kiln-harness-tuner-experiment-build`, plus `references/merging.md` for a
 merge item, `references/skill-authoring.md` for a skill lever, and
@@ -287,9 +308,15 @@ scope check, and it is there because this failure is hard to see otherwise.
 **Dispatched** once per `experiment` item, after code has measured it.
 
 **Given** `AnalysisInput` — the item, the candidate run config id, the
-`AnalysisBundle` (the label-free numbers table plus every named hole in it),
-its own experiment memory id, and `content_budget`: the chars its
-`memory_content` can take after the lines code adds to the record.
+`AnalysisBundle` (the numbers table, with no verdict label, plus every named
+hole in it), its own experiment memory id, `content_budget`: the chars its
+`memory_content` can take after the lines code adds to the record, and
+`prediction`: the item's `target_items` and `at_risk_items` graded by code on
+the arm's train rows, with the fix check (`predictions.py`). The grade is
+caution. Code changes no verdict for it. On a classifier task the bundle's
+`label_spreads` holds the classes that the candidate and its parent gave on
+train beside the classes that the items expect
+([architecture.md](architecture.md) section 7.4).
 
 **Must return** `ExperimentResult`:
 
@@ -305,6 +332,11 @@ its own experiment memory id, and `content_budget`: the chars its
   with exactly one owner: the skill.
 - `per_ingredient_outcomes` — required for a merge, since promotion's
   fixed-issue writes are sourced from those rows.
+- `failure_notes` — for each failing item whose trace it read on the
+  candidate: the kind of failure (`config`, `eval_data`, `judge`,
+  `environment` or `noise`), the step that lost the item, and the failure
+  pattern. Code stores them, and the planner gets them on its failure
+  cards.
 
 It reads numbers. It never re-derives them, and no arithmetic happens in its
 context.
@@ -384,7 +416,10 @@ label their numbers val-grade.
 
 Code also appends the `## Design review` section: the code detections and the
 baseline reviewer's findings for each baseline of the run
-([architecture.md](architecture.md) section 11).
+([architecture.md](architecture.md) section 11). On a classifier task, code
+appends the `## Label spread (code-computed)` section too: the classes given
+beside the classes expected, on train, for each baseline and for each
+candidate with a collapsed row.
 
 **Skill:** `kiln-harness-tuner-report`. Where the knowledge helps it explain
 the run, the template names `references/report.md` of the knowledge skill.
@@ -457,7 +492,18 @@ long numbers in its input and expected output, every eight-word run of its
 input and its longer expected values. A string in more than a fifth of the
 train items is boilerplate and is not searched; a string the parent or the
 task's instructions already have is not added. A match is a leak — the
-finding starts `exact match:` — and the session is not dispatched. Code reads skill text from the
+finding starts `exact match:` — and the session is not dispatched.
+
+**The trace-copy pre-check** runs in code at the same point. It searches the
+train trace files of the parent run config for every eight-word run of the
+lines the build added: in the judge's reason, in the agent's output and in
+the user turns. Text that the parent or the task's instructions have, a
+train input, text of a tool result, and text in the traces of many items
+are not a copy ([architecture.md](architecture.md) section 4 has the
+rules). A match is a leak — the finding starts `trace copy:` — and the
+session is not dispatched.
+
+Code reads skill text from the
 project's `skills/` tree on disk (`prompt_text.rc_texts`): `SKILL.md`, the
 `references/` files and the text files under `assets/`. A binary asset is not
 read, and neither is an asset over 256 KiB, so a change to one is not reviewed.
@@ -526,8 +572,11 @@ The detectors run in each of these cases.
 **Given** `BaselineReviewInput`: the baseline run config id; `detections`,
 the facts that the detectors found; `samples`, for each active eval up to 4
 of the baseline's stored train items and 20 in all, taken in the order of
-the train set and never chosen by score; and `known_smells`, the id of each
-smell document. Everything else it reads for itself, through its gateway
+the train set and never chosen by score; `known_smells`, the id of each
+smell document; and `earlier_issues`, the open smell issues of the
+baselines that this one replaced and that need a reader, at most 15, each
+with its id, its smell, the earlier run config and its text. Everything
+else it reads for itself, through its gateway
 operations: the run config, its prompt, its skills, its tools and their
 definitions, and the train traces of the samples (and more, when a smell
 needs more evidence).
@@ -541,6 +590,9 @@ needs more evidence).
   planner chooses.
 - `detection_checks`, one `DetectionCheck` for each detection: `holds` is
   true, false, or null when reading cannot tell, with a one-sentence note.
+- `issue_checks`, one `SmellIssueCheck` for each earlier issue: `shows` is
+  true when the present baseline still shows the smell, false when it does
+  not, or null when reading cannot tell, with a one-sentence note.
 - `notes`, a design issue that fits no smell.
 
 **Code writes the issues.** The role has no write of any kind. Code checks
@@ -551,7 +603,20 @@ issue for each finding (`memory.record_smell`): tags `issue`, `p1`,
 `smell`, `smell_<id>` and `audited_rc_<rc>`, bound to no eval, so that the
 planner can plan a fix arm on it. An open issue of the same smell and run
 config is not written twice. A write that fails keeps the other issues,
-and the review's reason names it. The review gets one retry, and none after
+and the review's reason names it.
+
+**Code closes the earlier issues.** A smell issue of an earlier baseline
+is closed when the present baseline no longer shows the smell
+([architecture.md](architecture.md) section 18.6). For a smell that only
+code detects, code decides alone: each of its detectors could tell, and
+none fires. For a smell that an agent detects, the reviewer decides with
+`shows: false`, and code checks that each detector of the smell could
+tell and that none fires. A finding of the smell in the same review
+keeps the issue open, for both kinds. Code writes the `FIXED:`
+prefix and one line with its own basis (`memory.close_smell`). Any other
+reading keeps the issue open.
+
+The review gets one retry, and none after
 a time-out or a result that cannot be read, because it sits before the
 planner on the run's clock.
 
@@ -561,9 +626,11 @@ as files, like the planner. It does not get `get_train_expected` or
 `get_task_run`: an expected output serves only to judge whether an answer
 is right, and the reviewer must not judge that, or diagnose why an eval
 item failed. It runs under the read-only settings, with the trace-folder
-read rule of the trace readers. That rule also lets it read the `_expected/`
-files that the `get_train_expected` calls of other roles write in the trace
-folder. Its skill forbids them; no settings rule denies them.
+read rule of the trace readers. The `get_train_expected` calls of other
+roles write `_expected/` files in the trace folder. The dispatcher denies
+the reviewer that folder for each agent CLI
+([architecture.md](architecture.md) section 18.5), and its skill tells it
+not to open them.
 
 **Skill:** `kiln-harness-tuner-baseline-review`. The template names
 `references/smells.md` of the knowledge skill.

@@ -49,9 +49,11 @@ from kiln_harness_tuner.memory_schema import (
     CARRIED_KEYS,
     CONTENT_MAX_CHARS,
     DEFAULT_ISSUE_PRIORITY,
+    DROPPED_IDEA_TAG,
     EXPERIMENT_TRANSITIONS,
     FINDING_MAX_CHARS,
     HISTORY_TRUNCATION_MARKER,
+    IDEA_DROP_FAILURES,
     ISSUE_OVERVIEW_LEAD,
     ISSUE_TERMINAL_STATES,
     MERGE_TECHNIQUE,
@@ -66,6 +68,7 @@ from kiln_harness_tuner.memory_schema import (
     VAL_STATS_OVERVIEW,
     VAL_STATS_TAG,
     BaselineView,
+    DroppedIdea,
     ExperimentState,
     ExperimentView,
     FixOpening,
@@ -138,6 +141,7 @@ from kiln_harness_tuner.schemas import (
     ProbeResult,
     PromotionDecision,
     RcChange,
+    RejectedIdea,
     ResidualGateResult,
     ScreenResult,
     SmellFinding,
@@ -506,12 +510,14 @@ def verdict_content(stored: ExperimentView, content: str) -> str:
     carried = {
         "issue": stored.issue_id,
         "technique": stored.technique,
+        "idea": stored.idea,
         "rc": stored.rc_id,
         "reused rc": stored.reused_rc_id,
         "change": stored.change_summary,
         "generality": stored.generality,
         "judge copy": stored.judge_copy,
         "reference check": stored.reference_check,
+        "growth": stored.growth,
     }
     for key in CARRIED_KEYS:
         value = carried[key]
@@ -777,6 +783,136 @@ class MemoryWriter:
             per_issue[lever] = per_issue.get(lever, 0) + 1
         return attempts
 
+    async def rejected_ideas(self) -> list[RejectedIdea]:
+        """Each idea that failed at least once on an issue, over every run on
+        the task, with its count: the lasting record behind the
+        three-failures rule.
+
+        It is counted from the task's experiment records, which outlive a
+        run. The idea of an arm is `ExperimentView.idea_key`: the lever and
+        the technique documents its hypothesis names. A failure is an arm
+        that ended REFUTED, NOT LANDED or DEAD END (`ExperimentView.failed`).
+        An arm that measures a run config again (`reused rc:`) and the arm
+        that built it count once: failures are counted by run config, and an
+        arm with no run config counts by its own record. A merge has no one
+        issue and is not counted.
+
+        `dropped`: `IDEA_DROP_FAILURES` failures and no win on the issue. A
+        `dropped_idea` record keeps an idea dropped when the experiment
+        records that counted it are gone; a later win lifts the drop, and a
+        lifted record keeps nothing (`sync_dropped_ideas` stamps it). The
+        list has dropped ideas first, then the most failures. `arms` is in
+        the order of the memory listing."""
+        rows = await self._list(self.task_scope, [RecordKind.EXPERIMENT.value])
+        failures: dict[tuple[str, str], dict[str, str]] = {}
+        wins: dict[tuple[str, str], int] = {}
+        records = await self._get_many(row.id for row in rows) if rows else []
+        for record in records:
+            view = ExperimentView.from_record(record)
+            idea = view.idea_key
+            if view.issue_id is None or idea is None or view.is_merge:
+                continue
+            key = (view.issue_id, idea)
+            if view.won:
+                wins[key] = wins.get(key, 0) + 1
+            elif view.failed:
+                build = view.rc_id or view.reused_rc_id or f"record:{view.id}"
+                failures.setdefault(key, {})[build] = view.label or view.id
+        stored: dict[tuple[str, str], tuple[str, DroppedIdea]] = {}
+        for record in await self._dropped_idea_records():
+            parsed = DroppedIdea.parse(record.content)
+            if parsed is not None:
+                stored.setdefault((parsed.issue_id, parsed.idea), (record.id, parsed))
+        ideas: list[RejectedIdea] = []
+        for key in sorted(set(failures) | set(stored)):
+            issue_id, idea = key
+            arms = list(failures.get(key, {}).values())
+            memory_id, record_view = stored.get(key, (None, None))
+            keeps = record_view is not None and not record_view.lifted
+            count = len(arms)
+            if keeps and record_view.failures > count:
+                # The arms' records are gone: the dropped record has the count.
+                count, arms = record_view.failures, list(record_view.arms)
+            won = wins.get(key, 0)
+            ideas.append(
+                RejectedIdea(
+                    issue_memory_id=issue_id,
+                    idea=idea,
+                    failures=count,
+                    wins=won,
+                    dropped=won == 0 and (count >= IDEA_DROP_FAILURES or keeps),
+                    arms=arms,
+                    dropped_memory_id=memory_id,
+                )
+            )
+        ideas.sort(key=lambda i: (not i.dropped, -i.failures, i.issue_memory_id))
+        return ideas
+
+    async def _dropped_idea_records(self) -> list[MemoryRecord]:
+        rows = await self._list(self.task_scope, [DROPPED_IDEA_TAG])
+        return await self._get_many(row.id for row in rows) if rows else []
+
+    async def sync_dropped_ideas(
+        self, ideas: list[RejectedIdea]
+    ) -> tuple[list[RejectedIdea], list[RejectedIdea]]:
+        """Bring the `dropped_idea` records in line with `ideas`:
+
+        - write the record of each dropped idea that has none yet
+          (`DroppedIdea`: a task-scope `dead_end`, so a planner reads it
+          with the dead ends, in this run and in every later one);
+        - stamp ` — LIFTED <MM-DD>` on the record of an idea that a later
+          win lifted, once, so the record no longer reads as a dead end.
+
+        Returns `(written, lifted)`. `ideas` gets the new records' ids."""
+        written: list[RejectedIdea] = []
+        lifted: list[RejectedIdea] = []
+        for idea in ideas:
+            if not idea.dropped and idea.dropped_memory_id and idea.wins:
+                if await self._lift_dropped_idea(idea.dropped_memory_id):
+                    lifted.append(idea)
+                continue
+            if not idea.dropped or idea.dropped_memory_id is not None:
+                continue
+            record = DroppedIdea(
+                issue_id=idea.issue_memory_id,
+                idea=idea.idea,
+                failures=idea.failures,
+                arms=tuple(idea.arms),
+                date=self._iso_date(),
+            )
+            idea.dropped_memory_id = await self._post(
+                _fit_stateful(record.overview_head, record.overview_tail, ""),
+                self.task_scope,
+                record.render(),
+                [RecordKind.DEAD_END.value, DROPPED_IDEA_TAG],
+            )
+            written.append(idea)
+        return written, lifted
+
+    async def _lift_dropped_idea(self, memory_id: str) -> bool:
+        """Stamp a `dropped_idea` record as lifted. False when it is
+        already lifted, or is not a record code wrote."""
+        record = await self._get(memory_id)
+        parsed = DroppedIdea.parse(record.content)
+        if parsed is None or parsed.lifted:
+            return False
+        stamp = self._date()
+        lifted = DroppedIdea(
+            issue_id=parsed.issue_id,
+            idea=parsed.idea,
+            failures=parsed.failures,
+            arms=parsed.arms,
+            date=parsed.date,
+            lifted=stamp,
+        )
+        overview = _fit_stateful(
+            lifted.overview_head,
+            lifted.overview_tail,
+            f"{DroppedIdea.LIFTED_STAMP}{stamp}",
+        )
+        await self._patch(memory_id, {"overview": overview, "content": lifted.render()})
+        return True
+
     async def issues_by_eval(self) -> dict[str, list[str]]:
         """eval id → the ids of the task's `issue` records bound to it (the
         `eval_<id>` tag). The code-side promotion rule maps a regressed val
@@ -970,6 +1106,8 @@ class MemoryWriter:
                 head_to_head_group=work.head_to_head_group,
                 reused_rc_id=work.existing_rc_id,
                 wildcard=work.wildcard,
+                target_items=tuple(work.target_items),
+                at_risk_items=tuple(work.at_risk_items),
             )
             # The technique is bounded before the label is
             # composed, so the label never fills the overview cap.
@@ -1141,6 +1279,18 @@ class MemoryWriter:
             exp_mem_id, {"content": _append_experiment_content(record.content, line)}
         )
 
+    async def record_growth(self, exp_mem_id: str, finding: str) -> None:
+        """Append the growth limit's `growth:` line to the RUNNING record
+        (`kiln_harness_tuner.growth`): a build over the limit, the one
+        rebuild, or why the check could not run. Carried past the verdict
+        (`CARRIED_KEYS`), like the `generality:` line."""
+        record = await self._get_experiment(exp_mem_id)
+        self._require_move(record, ExperimentState.VERDICT, "record its check")
+        line = render_kv([("growth", head_value(finding, FINDING_MAX_CHARS))])
+        await self._patch(
+            exp_mem_id, {"content": _append_experiment_content(record.content, line)}
+        )
+
     async def record_residual(self, exp_mem_id: str, gate: ResidualGateResult) -> None:
         """Append the residual-minibatch gate's lines to the RUNNING record: the result,
         the items still failing and the guards broken — `eval: id, id; eval: id` — so
@@ -1153,6 +1303,17 @@ class MemoryWriter:
             f"residual still failing: {_by_eval(gate.still_failing)}",
             f"residual guards broke: {_by_eval(gate.broken_guards)}",
         ]
+        await self._patch(
+            exp_mem_id, {"content": _append_experiment_content(record.content, lines)}
+        )
+
+    async def record_prediction(self, exp_mem_id: str, lines: list[str]) -> None:
+        """Append the graded prediction and the fix check
+        (`kiln_harness_tuner.predictions.grade_lines`) to the RUNNING record
+        of an arm that a stop rule ended. A completed arm's lines go on its
+        verdict (`items._execute_plan_item`)."""
+        record = await self._get_experiment(exp_mem_id)
+        self._require_move(record, ExperimentState.VERDICT, "record its grade")
         await self._patch(
             exp_mem_id, {"content": _append_experiment_content(record.content, lines)}
         )
@@ -1720,6 +1881,43 @@ class MemoryWriter:
         )
         records = await self._get_many(s.id for s in summaries)
         return [IssueView.from_record(r) for r in records]
+
+    async def open_smell_issues(self, rc_ids: Iterable[str]) -> list[IssueView]:
+        """Every smell issue that is not closed and that was found in one of
+        the run configs `rc_ids`, hydrated. One listing read, and no read at
+        all when `rc_ids` is empty."""
+        wanted = {f"{AUDITED_RC_TAG_PREFIX}{rc_id}" for rc_id in rc_ids}
+        if not wanted:
+            return []
+        summaries = await self._list(
+            self.task_scope, [RecordKind.ISSUE.value, SMELL_TAG]
+        )
+        records = await self._get_many(
+            s.id
+            for s in summaries
+            if wanted & set(s.tags)
+            and issue_state(s.overview) not in ISSUE_TERMINAL_STATES
+        )
+        return [IssueView.from_record(r) for r in records]
+
+    async def close_smell(self, issue_id: str, rc_id: str, basis: str) -> bool:
+        """Close a smell issue of an earlier baseline that the baseline
+        `rc_id` no longer shows: the `FIXED:` prefix and one line with
+        `basis`, code's own sentence. False, and no write, when the issue is
+        closed already: the loop never rewrites a decided issue."""
+        issue = await self._get_issue(issue_id)
+        if issue.state in ISSUE_TERMINAL_STATES:
+            return False
+        await self._patch(
+            issue_id,
+            {
+                "overview": set_state_prefix(issue.overview, IssueState.FIXED),
+                "content": _append_content(
+                    issue.content, IssueNote.smell_gone(self._date(), rc_id, basis)
+                ),
+            },
+        )
+        return True
 
     async def record_smell(
         self, finding: SmellFinding, rc_id: str, *, title: str | None = None
