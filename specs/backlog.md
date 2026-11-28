@@ -459,25 +459,6 @@ leak risk before anything teaches it.
 The v2 eval-input routes, multi-turn synthetic items and world resets are not reachable. Decide
 what the tuner must read.
 
-### What the planner is given for each failed item
-
-- Kind: code
-- Where: tuner
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-The input, the output, what was expected, the step that lost it, a matching success, and a label
-for the kind of failure. Never a score alone.
-
-### A lasting record of each issue and each rejected idea
-
-- Kind: code
-- Where: tuner
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-An idea is dropped after three failures.
-
 ### A "fix elsewhere" result in the report
 
 - Kind: code
