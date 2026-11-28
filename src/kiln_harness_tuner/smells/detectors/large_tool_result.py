@@ -15,7 +15,7 @@ from kiln_harness_tuner.smells.thresholds import (
     LARGE_TOOL_RESULT_CHARS,
     LARGE_TOOL_RESULT_CHARS_SOURCE,
 )
-from kiln_harness_tuner.smells.traces import NAME_CHARS, place
+from kiln_harness_tuner.smells.traces import NAME_CHARS, no_traces, place
 
 
 def detect(inputs: DetectorInputs) -> list[Detection]:
@@ -59,4 +59,5 @@ DETECTOR = Detector(
     smell="tool-results-flood-the-context",
     run=detect,
     reads_traces=True,
+    blind=no_traces,
 )

@@ -220,9 +220,10 @@ def test_the_v1_playbook_is_present_with_its_kind(playbook):
 # detectors. `too-many-narrow-tools` was split after V1 into `too-many-tools`
 # and `unnecessary-tools`: a count of tools and a tool set with tools it does
 # not need are two issues. Then the smells added after V1: `old-model` (the
-# model-provider-info project), and the three that the detectors from the
-# trace counts added. Those detectors also gave a code detector to three V1
-# smells.
+# model-provider-info project), `too-many-skills` (the backlog entry
+# "Smell: very many skills"), and the three that the detectors from the
+# trace counts added. Those detectors also gave a code detector to three
+# V1 smells.
 CODE = ["code"]
 AGENT = ["agent"]
 BOTH = ["code", "agent"]
@@ -245,6 +246,7 @@ V1_SMELL_DETECTION = {
     "repeated-identical-calls": (BOTH, ["repeated_call"]),
     "runs-close-to-a-limit": (BOTH, ["run_near_limit"]),
     "skill-never-opened": (BOTH, ["unused_skill"]),
+    "too-many-skills": (CODE, ["many_skills"]),
 }
 
 

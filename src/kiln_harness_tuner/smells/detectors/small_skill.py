@@ -60,5 +60,8 @@ def detect(inputs: DetectorInputs) -> list[Detection]:
 
 
 DETECTOR = Detector(
-    id="small_skill", smell="skill-too-small-to-earn-its-place", run=detect
+    id="small_skill",
+    smell="skill-too-small-to-earn-its-place",
+    run=detect,
+    blind=lambda inputs: inputs.texts.skills is None,
 )

@@ -9,13 +9,22 @@ reviewer can open that trace.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from kiln_harness_tuner.smells.model import DetectorInputs
 
 # Kiln and the providers limit a tool name and a skill name to 64
 # characters. Kiln's ids have 12 digits. Each cut keeps a fact inside the
 # 300-character limit of a detection for any other source.
 NAME_CHARS = 64
 ID_CHARS = 24
+
+
+def no_traces(inputs: DetectorInputs) -> bool:
+    """The `blind` rule of a detector that reads traces: with no stored
+    train run, an empty answer does not show that the smell is absent."""
+    return not inputs.trace_stats
 
 
 def place(stats: Mapping[str, Any]) -> str:

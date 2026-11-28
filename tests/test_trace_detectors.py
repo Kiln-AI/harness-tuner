@@ -11,7 +11,16 @@ from dataclasses import replace
 from pathlib import Path
 
 from conftest import make_ctx
+from fake_dispatcher import ok
 from fake_kiln import make_eval, make_run
+from test_smell_issue_closing import (
+    LINEAGE,
+    NEW,
+    earlier_issue,
+    gone,
+    new_baseline_ctx,
+    state,
+)
 from test_smells import JUDGEMENT_WORDS, baseline_row, events
 from trace_detector_cases import (
     FIRING,
@@ -25,12 +34,14 @@ from trace_detector_cases import (
 )
 
 from kiln_harness_tuner.gateway.trace_files import trace_stats
+from kiln_harness_tuner.memory_schema import IssueState
 from kiln_harness_tuner.prompt_text import SkillText
-from kiln_harness_tuner.schemas import Detection
+from kiln_harness_tuner.schemas import BaselineReviewResult, Detection
 from kiln_harness_tuner.smells import (
     DETECTORS,
     Detector,
     DetectorInputs,
+    ensure_baseline_reviewed,
     run_detectors,
 )
 from kiln_harness_tuner.smells.detectors.run_near_limit import share_of
@@ -600,3 +611,63 @@ async def test_run_detectors_is_silent_on_traces_when_no_train_run_is_stored():
     with_skill = replace(seen[0], texts=replace(seen[0].texts, skills={"s": small}))
     found = [d for detector in DETECTORS for d in detector.run(with_skill)]
     assert [d.detector for d in found] == ["small_skill"]
+
+
+# ---- blind: when an empty answer does not show that the smell is absent ----
+
+TRACE_SMELLS = {BY_ID[d].smell: d for d in TRACE_DETECTORS}
+
+
+def test_each_trace_detector_is_blind_with_no_stored_run():
+    for detector_id in TRACE_DETECTORS:
+        without = replace(FIRING[detector_id], trace_stats=[])
+        assert BY_ID[detector_id].blind(without), detector_id
+
+
+def test_each_trace_detector_can_tell_on_runs_that_it_can_read():
+    runs = [
+        run(f"item_{i}", ("lookup", {}, "row"), input_tokens=10)
+        for i in range(UNUSED_MIN_RUNS)
+    ]
+    readable = given(runs, [tool("lookup")], [skill("s", "b" * 500)], window=1_000)
+    for detector_id in (*TRACE_DETECTORS, "small_skill"):
+        assert not BY_ID[detector_id].blind(readable), detector_id
+
+
+def test_a_trace_detector_is_blind_when_one_input_is_missing():
+    runs = [run(f"item_{i}", input_tokens=10) for i in range(UNUSED_MIN_RUNS)]
+    base = given(runs, [tool("lookup")], [skill("s")], window=1_000)
+    few = replace(base, trace_stats=runs[:-1])
+    assert BY_ID["unused_tool"].blind(few)
+    assert BY_ID["unused_skill"].blind(few)
+    assert BY_ID["unused_tool"].blind(replace(base, unread_tools=("mcp::x",)))
+    no_skills = replace(base, texts=replace(base.texts, skills=None))
+    assert BY_ID["unused_skill"].blind(no_skills)
+    assert BY_ID["small_skill"].blind(no_skills)
+    # `run_near_limit` cannot read the context window without these.
+    assert BY_ID["run_near_limit"].blind(given(runs, window=None))
+    assert BY_ID["run_near_limit"].blind(given(plain_runs(3), window=1_000))
+
+
+async def test_with_no_stored_run_no_trace_detector_is_sure():
+    ctx = traced_ctx([])
+    sure: set[str] = set()
+    assert await run_detectors(ctx, "rc_base", sure=sure) == []
+    assert not sure & set(TRACE_DETECTORS)
+    assert {"long_prompt", "many_tools"} <= sure
+
+
+async def test_with_no_stored_run_an_earlier_trace_smell_issue_stays_open():
+    """The new baseline has no stored train run. The design reviewer reads
+    each earlier issue of a trace smell as gone, and code still closes
+    none: a smell of both kinds needs a sure detector too."""
+    ctx = new_baseline_ctx(review=True)
+    smells = sorted(TRACE_SMELLS)
+    issues = [await earlier_issue(ctx, smell) for smell in smells]
+    ctx.dispatch.queue(
+        "baseline_review",
+        ok(BaselineReviewResult(issue_checks=[gone(i) for i in issues])),
+    )
+    await ensure_baseline_reviewed(ctx, NEW, lineage=LINEAGE)
+    assert not ctx.sure_detectors & set(TRACE_DETECTORS)
+    assert [state(ctx, i) for i in issues] == [IssueState.OPEN] * len(smells)

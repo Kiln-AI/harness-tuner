@@ -24,7 +24,7 @@ from kiln_harness_tuner.smells.thresholds import (
     NEAR_LIMIT_PERCENT,
     NEAR_LIMIT_PERCENT_SOURCE,
 )
-from kiln_harness_tuner.smells.traces import place
+from kiln_harness_tuner.smells.traces import no_traces, place
 
 
 def share_of(limit: int) -> int:
@@ -107,9 +107,23 @@ def detect(inputs: DetectorInputs) -> list[Detection]:
     return [*_tool_steps(inputs), *_context_window(inputs)]
 
 
+def blind(inputs: DetectorInputs) -> bool:
+    """With no stored train run, or when it cannot read the second limit:
+    the catalogue has no context window for the model, or no run stores the
+    usage of each call. A run close to the window is then not seen."""
+    model = inputs.model
+    window = model.context_window if model is not None else None
+    return (
+        no_traces(inputs)
+        or not window
+        or not any(_largest_input(run) > 0 for run in inputs.trace_stats)
+    )
+
+
 DETECTOR = Detector(
     id="run_near_limit",
     smell="runs-close-to-a-limit",
     run=detect,
     reads_traces=True,
+    blind=blind,
 )

@@ -21,6 +21,12 @@ from kiln_harness_tuner.smells.traces import item_count, listed
 NAMES_BUDGET = 150
 
 
+def blind(inputs: DetectorInputs) -> bool:
+    """The stored runs cover fewer train items than the reference, or a tool
+    definition could not be read, so that tool is not checked."""
+    return item_count(inputs.trace_stats) < UNUSED_MIN_RUNS or bool(inputs.unread_tools)
+
+
 def detect(inputs: DetectorInputs) -> list[Detection]:
     runs = inputs.trace_stats
     items = item_count(runs)
@@ -54,5 +60,9 @@ def detect(inputs: DetectorInputs) -> list[Detection]:
 
 
 DETECTOR = Detector(
-    id="unused_tool", smell="unnecessary-tools", run=detect, reads_traces=True
+    id="unused_tool",
+    smell="unnecessary-tools",
+    run=detect,
+    reads_traces=True,
+    blind=blind,
 )
