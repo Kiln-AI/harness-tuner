@@ -411,6 +411,9 @@ class Ctx:
     # Arms the residual-minibatch gate stopped this run, for the
     # planner (`schemas.ResidualMiss`).
     residual_misses: list[Any] = field(default_factory=list)
+    # This run's arms with their item-level predictions graded on train
+    # rows, for the planner (`schemas.PredictionGrade`).
+    graded_predictions: list[Any] = field(default_factory=list)
     # Candidates the gate blocked this run for copying eval
     # text, for the planner (`schemas.GateBlock`).
     gate_blocks: list[GateBlock] = field(default_factory=list)
@@ -490,6 +493,10 @@ class Ctx:
     #   they were run on. Run again when a promotion moves the baseline.
     detections: list[Detection] = field(default_factory=list)
     detected_rc_id: str | None = None
+    # The detectors whose answer on that baseline is sure: each ran with no
+    #   error and could read what it needs. Only such a detector shows that
+    #   its smell is absent (`smells.run.close_earlier_smell_issues`).
+    sure_detectors: frozenset[str] = frozenset()
     # The baseline reviewer (`smells.ensure_baseline_reviewed`): once for each
     #   baseline, after the detectors (cli: on, unless `--no-design-review`;
     #   other tests leave it off). `reviewed_rc_id`: the baseline the step
@@ -796,10 +803,12 @@ async def _run_loop(
         # The smell detectors, then the baseline reviewer, once for each
         # baseline: at wave 1, and on the wave after a promotion. It never
         # raises, apart from a quota error. A wrap-up wave runs the detectors
-        # only: no planner after it would read the review. The time limit is
+        # only: no planner after it would read the review. The step also
+        # closes the open smell issues of the earlier baselines of `lineage`
+        # that this baseline no longer shows. The time limit is
         # not checked again after the review: it is checked at wave
         # boundaries only, and the review is part of this wave.
-        await ensure_baseline_reviewed(ctx, baseline, wrap_up=wrap_up)
+        await ensure_baseline_reviewed(ctx, baseline, wrap_up=wrap_up, lineage=lineage)
 
         # The planning dispatch is a full agent session and the run's longest
         # silence (minutes with only the header printed) —
@@ -1061,6 +1070,7 @@ async def _dispatch_plan(
                 ),
                 screening_notes=list(ctx.screening_notes),
                 residual_misses=list(ctx.residual_misses),
+                graded_predictions=list(ctx.graded_predictions),
                 gate_blocks=list(ctx.gate_blocks),
                 measurement_prices=await measurement_prices(
                     ctx, baseline.rc_id, remaining_run_budget(ctx)

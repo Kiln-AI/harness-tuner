@@ -661,6 +661,12 @@ class IssueNote:
         return f"- WONT_FIX ({date}): {reason}"
 
     @staticmethod
+    def smell_gone(date: str, rc_id: str, basis: str) -> str:
+        """A smell issue of an earlier baseline, closed by code: `basis` is
+        code's own sentence, never an agent's."""
+        return f"- no longer shown on baseline {rc_id} ({date}): {basis}"
+
+    @staticmethod
     def eval_built(eval_id: str, date: str) -> str:
         """The durable eval↔issue link, the human-readable twin of
         the `eval_<id>` tag."""
@@ -1112,9 +1118,12 @@ TECHNIQUE_MAX_CHARS = 60  # the lever name: `prompt`, `skill`, `tool_config`
 HYPOTHESIS_MAX_CHARS = 900
 PREDICTED_EFFECT_MAX_CHARS = 300
 HEAD_ID_MAX_CHARS = 120  # a run config, eval or memory id; a group name
+PREDICTED_ITEMS_MAX_CHARS = 300  # the `target items:` and `at-risk items:` ids
 CONFLICT_FLAGS_MAX_CHARS = 600
 CHANGE_MAX_CHARS = 300  # the build's `change:` summary
-FINDING_MAX_CHARS = 400  # a `generality:`, `judge copy:` or `reference check:`
+FINDING_MAX_CHARS = (
+    400  # a `generality:`, `judge copy:`, `reference check:` or `growth:`
+)
 #   finding
 
 
@@ -1259,6 +1268,12 @@ class FixOpening:
     head_to_head_group: str | None = None
     reused_rc_id: str | None = None  # measures a prior run's built rc
     wildcard: bool = False  # the wave's out-of-the-box arm
+    # The plan's item-level prediction (train ids): the items the change
+    #   should fix, and the items the parent passes that it could break.
+    #   Code grades them after the train measurement
+    #   (`kiln_harness_tuner.predictions`).
+    target_items: tuple[str, ...] = ()
+    at_risk_items: tuple[str, ...] = ()
 
     def render(self) -> str:
         pairs = [
@@ -1273,6 +1288,14 @@ class FixOpening:
             ("technique", technique_label(self.technique)),
             ("idea", idea_key(self.technique, self.hypothesis)),
         ]
+        for key, ids in (
+            ("target items", self.target_items),
+            ("at-risk items", self.at_risk_items),
+        ):
+            if ids:
+                pairs.append(
+                    (key, head_value(", ".join(ids), PREDICTED_ITEMS_MAX_CHARS))
+                )
         if self.head_to_head_group:
             pairs.append(
                 (
@@ -1338,6 +1361,7 @@ CARRIED_KEYS = (
     "generality",
     "judge copy",
     "reference check",
+    "growth",
 )
 # Every `key: value` line of an experiment record that code reads
 # back (`ExperimentView`). The append clamp (`memory._fit_experiment_content`)
@@ -1355,6 +1379,14 @@ EXPERIMENT_HEAD_KEYS = frozenset(
         "wildcard",
         "merge of",
         "conflict flags",
+        # The plan's named items, and the grade code writes after the train
+        # measurement (`kiln_harness_tuner.predictions.PREDICTION_LINE_KEYS`).
+        "target items",
+        "at-risk items",
+        "predicted fixes",
+        "predicted risks",
+        "breaks not predicted",
+        "fix check",
         *CARRIED_KEYS,
     }
 )
@@ -1430,6 +1462,9 @@ class ExperimentView:
     # Content `idea:` — the key the three-failures rule counts (`idea_key`),
     #   written when the arm opens. None on a merge and on an older record.
     idea: str | None = None
+    # Content `growth:` — the growth limit's finding
+    #   (`kiln_harness_tuner.growth`), as for `generality`
+    growth: str | None = None
 
     @classmethod
     def from_record(cls, record: MemoryRecord) -> ExperimentView:
@@ -1479,6 +1514,7 @@ class ExperimentView:
             judge_copy=first.get("judge copy"),
             reference_check=first.get("reference check"),
             idea=first.get("idea"),
+            growth=first.get("growth"),
             ingredients=tuple(ingredients),
             rejection_noted=rejection_noted,
             held_noted=held_noted,

@@ -218,6 +218,11 @@ class FixWork(BaseModel):
     #   of the split is never judged. Empty → no named block. Never test/val
     #   ids.
     target_items: list[str] = []
+    # The eval-input ids (train lane) the parent PASSES and this change
+    #   could break: the plan's risk prediction. They change no queue and no
+    #   stop rule. Code grades them, with `target_items`, after the train
+    #   measurement (`kiln_harness_tuner.predictions`). Never test/val ids.
+    at_risk_items: list[str] = []
     # The wave's out-of-the-box arm — chosen for the size of its
     #   possible win, not for confidence in it (a progressive-disclosure
     #   skill in place of a 52 KB prompt, a pipeline, a new surface). The
@@ -397,6 +402,81 @@ class RejectedIdea(BaseModel):
     # The failed arms, as their record labels (`EXP <MMDD>-<item>`).
     arms: list[str] = []
     dropped_memory_id: str | None = None
+
+
+class GradedItem(BaseModel):
+    """One item an arm's plan named, as the train measurement left it
+    (`kiln_harness_tuner.predictions`). `role` `fix` is one of the plan's
+    `target_items`, `at_risk` one of its `at_risk_items`.
+
+    - `fixed` / `still_failing`: a `fix` item the parent fails.
+    - `held` / `broke`: an `at_risk` item the parent passes.
+    - `wrong_side`: the parent's result is not what the role needs (a `fix`
+      item the parent does not fail, an `at_risk` item it does not pass).
+    - `not_measured`: the item is not in the arm's train queue, the arm
+      stopped before it, or the candidate has no row on it."""
+
+    item_id: str
+    role: Literal["fix", "at_risk"]
+    eval_id: str | None = None  # None with `not_measured`
+    result: Literal[
+        "fixed", "still_failing", "held", "broke", "wrong_side", "not_measured"
+    ]
+
+
+class PredictionGrade(BaseModel):
+    """An arm's item-level predictions, graded by code on the rows of its
+    train measurement, and the fix check on the same rows
+    (`kiln_harness_tuner.predictions`). Train rows only. Caution for the
+    analyzer and the next planner: it never sets `successful`."""
+
+    item_id: str
+    rc_id: str
+    complete: bool  # the measurement judged its whole queue
+    items: list[GradedItem] = []
+    # Every judged item with a parent result and a candidate row.
+    failing_judged: int = 0  # the parent fails
+    fixed: int = 0
+    passing_judged: int = 0  # the parent passes
+    broke: int = 0
+    # The breaks the plan did not name in `at_risk_items`, per eval.
+    other_breaks: dict[str, list[str]] = {}
+    # The fix check's break half: `broke` of `passing_judged`, one-sided
+    #   exact binomial against `noise_rate` (the mean over those items of
+    #   max(the run's noise flip rate, the item's fragility)) at `alpha`.
+    noise_rate: float | None = None
+    alpha: float | None = None
+    break_p: float | None = None
+    breaks_clear: bool = False
+    # The lines code writes on the experiment record, composed once.
+    lines: list[str] = []
+
+    def named(self, role: str, result: str) -> dict[str, list[str]]:
+        """The named items of one role and result, per eval (`-` when the
+        item was not measured)."""
+        out: dict[str, list[str]] = {}
+        for g in self.items:
+            if g.role == role and g.result == result:
+                out.setdefault(g.eval_id or "-", []).append(g.item_id)
+        return {e: sorted(v) for e, v in sorted(out.items())}
+
+    def count(self, role: str, *results: str) -> int:
+        return sum(1 for g in self.items if g.role == role and g.result in results)
+
+    @property
+    def targets_pass(self) -> bool | None:
+        """Every `fix` item with a result now passes. None when the plan
+        named none, or none was measured."""
+        graded = self.count("fix", "fixed", "still_failing")
+        if not graded:
+            return None
+        return self.count("fix", "still_failing") == 0
+
+    @property
+    def flagged(self) -> bool:
+        """The fix check's flag: a target item still fails, or the breaks
+        are clearly above noise."""
+        return self.targets_pass is False or self.breaks_clear
 
 
 class ResidualMiss(BaseModel):
@@ -1586,6 +1666,10 @@ class ItemOutcome(BaseModel):
     #   timing — set when a timing rule of the engine stopped it
     speed_verdict: str | None = None  # the engine's stop line
     probe: ProbeResult | None = None  # a probe item's answer
+    # The arm's item-level predictions, graded on its train rows, and the
+    #   fix check (`kiln_harness_tuner.predictions`). None when nothing was
+    #   judged.
+    prediction: PredictionGrade | None = None
     # `kiln_harness_tuner.reference_check`: what the measured run config
     #   names and does not attach — a skill, or a tool the parent attached.
     #   Empty when the check found nothing or did not run.
@@ -1911,6 +1995,39 @@ class DetectionCheck(BaseModel):
     note: str = ""
 
 
+class EarlierSmellIssue(BaseModel):
+    """One open smell issue that the review of an earlier baseline wrote,
+    for the baseline reviewer to read again on the present baseline
+    (`smells.run.close_earlier_smell_issues`)."""
+
+    issue_id: str
+    smell: str  # the id of a smell document
+    rc_id: str  # the earlier baseline in which it was found
+    summary: str = Field(max_length=1200)  # what was seen then, and where
+
+
+class SmellIssueCheck(BaseModel):
+    """The baseline reviewer's reading of one earlier smell issue on the
+    present baseline."""
+
+    issue_id: str
+    shows: bool | None  # None: reading could not tell
+    note: str = ""
+
+
+class SmellIssueClosure(BaseModel):
+    """One smell issue of an earlier baseline that code closed, because the
+    present baseline no longer shows the smell. `closed_by`: `code` when
+    the detectors decide alone, `review` when the baseline reviewer read
+    the issue again. `basis` is composed by code."""
+
+    issue_id: str
+    smell: str
+    found_in_rc: str  # the earlier baseline in which it was found
+    closed_by: Literal["code", "review"]
+    basis: str
+
+
 class PlannerDetection(Detection):
     """One code detection as the planner gets it, with the baseline
     reviewer's reading of it (`DetectionCheck`), matched by smell and
@@ -1942,11 +2059,15 @@ class BaselineReviewInput(BaseModel):
     detections: list[Detection]
     samples: list[TraceSample]
     known_smells: list[str]  # the ids of every smell document
+    # The open smell issues of earlier baselines that need a reader: the
+    #   reviewer says whether the present baseline still shows each one.
+    earlier_issues: list[EarlierSmellIssue] = []
 
 
 class BaselineReviewResult(BaseModel):
     findings: list[SmellFinding] = []
     detection_checks: list[DetectionCheck] = []
+    issue_checks: list[SmellIssueCheck] = []
     notes: str = ""  # a design issue that fits no smell, in a few lines
 
 
@@ -1966,6 +2087,11 @@ class BaselineReview(BaseModel):
     issue_ids: list[str] = []
     detection_checks: list[DetectionCheck] = []
     notes: str = ""
+    # The reviewer's reading of each earlier smell issue in its input, and
+    #   the earlier smell issues that code closed on this baseline (any
+    #   status: the detectors run when the review does not).
+    issue_checks: list[SmellIssueCheck] = []
+    closed_issues: list[SmellIssueClosure] = []
 
 
 class BatchPlanInput(BaseModel):
@@ -2053,6 +2179,11 @@ class BatchPlanInput(BaseModel):
     # This run's arms the residual-minibatch gate stopped, with
     # the items still failing and the guards broken (`ResidualMiss`).
     residual_misses: list[ResidualMiss] = []
+    # This run's arms with their item-level predictions graded by code on
+    #   train rows, oldest first (`PredictionGrade`): what each arm's
+    #   `target_items` and `at_risk_items` did, the passing items it broke
+    #   that the plan did not name, and the fix check.
+    graded_predictions: list[PredictionGrade] = []
     # This run's candidates the gate BLOCKED for copying eval
     #   text, with the reasons (`GateBlock`). Earlier runs' blocks are on
     #   their experiment records (`- blocked at the val gate …`).
@@ -2110,6 +2241,11 @@ class RcBuildInput(BaseModel):
     #   tool it does not attach — each finding names the reference and
     #   where it is. Empty on a first build.
     reference_findings: list[str] = []
+    # `kiln_harness_tuner.growth`: the same one rebuild when the built run
+    #   config adds more harness text to its parent's than the growth limit
+    #   allows — the one finding gives the sizes, the limit and the places
+    #   that added the most. Empty on a first build.
+    growth_findings: list[str] = []
 
 
 class ProbeTrainInput(BaseModel):
@@ -2144,6 +2280,10 @@ class AnalysisInput(BaseModel):
     #   names and does not attach. A failure on the cases that use such a
     #   name can be the build's breakage, not the lever.
     reference_findings: list[str] = []
+    # The item's `target_items` and `at_risk_items` graded on the arm's
+    #   train rows, and the fix check (`kiln_harness_tuner.predictions`).
+    #   Caution, never a verdict. None when nothing was judged.
+    prediction: PredictionGrade | None = None
     # The chars `memory_content` can take: the content cap less the lines
     # code adds at the verdict (`memory.verdict_room`). Over it, the
     # dispatcher asks the session to shorten, then code clamps. The default

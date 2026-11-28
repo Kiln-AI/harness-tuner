@@ -141,6 +141,10 @@ flowchart TD
       the smells that it finds, with evidence, and says whether each code
       detection holds. It reads train only, and writes nothing. Code writes
       one `smell` issue for each finding.
+   3. After a promotion, code closes each smell issue of an earlier
+      baseline that the new baseline no longer shows. A detector decides
+      for a smell that only code detects. The design review decides for a
+      smell that needs a reader: it reads the earlier issue again.
 
    A review that fails, or that `--no-design-review` turns off, does not
    stop the run: the planner still gets the code detections. No review runs
@@ -169,17 +173,21 @@ flowchart TD
       model swap where one is allowed. It reads the technique that the planner named, in the
       knowledge system. It stamps the provenance and
       smoke-tests the config. It stops before any result exists.
-   2. Two text checks run before any money is spent on measurement:
+   2. Three checks of the text run before any money is spent on measurement:
       - The **generality check** looks for text that copies train items, first
-        in code (an exact-text search) and then in a review session.
+        in code (an exact-text search of the train items, and of the parent's
+        train traces) and then in a review session.
       - The **judge-copy check** looks for a run of 8 or more words that the
         candidate's whole prompt, input transform, skills or code tools
         share with a judge
         prompt, an eval spec or an eval description. It reads the whole text,
         so a phrase inherited from a parent is caught too. Text that the
         baseline or the task instructions already have is allowed.
+      - The **growth limit** compares the size of the candidate's whole text
+        with its parent's. A build that adds more than 200,000 characters in
+        one change is over the limit.
 
-      A hit in either check gets one rebuild, with the findings. A second hit
+      A hit in any check gets one rebuild, with the findings. A second hit
       ends the item.
    3. **Measurement on train.** Code judges the config in chunks of 12 items,
       up to the whole train split, and checks the stop rules after each chunk.
@@ -303,6 +311,13 @@ The goal is higher eval scores.
     out of 4 does not stop a candidate;
   - `targets`: an item that the planner named still fails after the first
     chunk.
+- **Graded predictions.** A plan can name the train items that a change
+  should fix and the train items that it could break. After the train
+  measurement, code grades them and applies the fix check: every target
+  item passes, and the items that passed and now fail are not clearly more
+  than noise explains. The result goes on the experiment record, to the
+  analysis, to the next plan and into the report. It is a flag, not a stop
+  rule: it never decides a verdict.
 - **Promotion.** With one candidate, a code rule decides. No eval may go down
   beyond doubt (its interval wholly below zero). At least one target eval must
   go up beyond doubt (significant, or its interval wholly above zero). A small
