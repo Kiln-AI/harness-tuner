@@ -60,8 +60,6 @@ from kiln_harness_tuner.schemas import (
 if TYPE_CHECKING:
     from kiln_harness_tuner.orchestrator import Ctx
 
-# The tag of an owner question's memory record, beside `constraint`.
-OWNER_QUESTION_TAG = "owner_question"
 # How many questions a run shows the owner, and how many new ones it keeps
 # from one review. The reviewer's skill asks for the same number.
 OWNER_QUESTIONS_MAX = 5

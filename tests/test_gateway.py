@@ -611,7 +611,7 @@ class TestMemory:
         assert not [c for c in kiln.calls if c[0] == "PATCH"]
         assert not (tmp_path / "run" / gw.MEMORY_FILE).exists()
 
-    @pytest.mark.parametrize("tag", ["val", "baseline"])
+    @pytest.mark.parametrize("tag", ["val", "baseline", "owner_question"])
     def test_no_update_adds_a_code_tag(self, tmp_path, tag):
         # The update path checks the same tags as the create path.
         gateway, kiln = _gateway(tmp_path, self._update_routes(), role="batch_plan")
@@ -635,6 +635,42 @@ class TestMemory:
             _run(gateway, "memory_update", id="m5", **change)
         assert not [c for c in kiln.calls if c[0] == "PATCH"]
         assert not (tmp_path / "run" / gw.MEMORY_FILE).exists()
+
+    OWNER_QUESTION = {
+        "id": "m7",
+        "overview": "OPEN: Which rule about refunds wins?",
+        "content": "question: Which rule about refunds wins?",
+        "tags": ["constraint", "owner_question"],
+        "scope": f"task::{TASK}",
+    }
+
+    @pytest.mark.parametrize("role", WRITER_ROLES)
+    def test_no_role_writes_an_owner_answer(self, tmp_path, role):
+        # Each planner reads an owner-question record as the owner's own
+        # guidance, so only the loop's code writes one.
+        gateway, kiln = _gateway(tmp_path, {}, role=role)
+        with pytest.raises(gw.GatewayError, match="`owner_question` tag.*code only"):
+            _run(
+                gateway,
+                "memory_create",
+                overview="Which rule about refunds wins? → The prompt wins",
+                scope=f"task::{TASK}",
+                tags=["constraint", "owner_question"],
+            )
+        assert not kiln.calls
+
+    @pytest.mark.parametrize("change", [{"overview": "Q? → yes"}, {"tags": []}])
+    def test_no_update_changes_an_owner_question(self, tmp_path, change):
+        routes = {
+            ("GET", f"/api/projects/{PROJECT}/memories/by_ids"): lambda q, _: [
+                self.OWNER_QUESTION
+            ],
+            ("PATCH", f"/api/projects/{PROJECT}/memories/m7"): self.OWNER_QUESTION,
+        }
+        gateway, kiln = _gateway(tmp_path, routes, role="batch_plan")
+        with pytest.raises(gw.GatewayError, match="`owner_question` tag.*code only"):
+            _run(gateway, "memory_update", id="m7", **change)
+        assert not [c for c in kiln.calls if c[0] == "PATCH"]
 
     def test_other_writes_and_rc_tags_still_pass(self, tmp_path):
         # An `rc_<id>` tag names the baseline's run config only on the

@@ -252,9 +252,10 @@ ROLE_OPS["baseline_review"] = (
 - No `get_train_expected` and no `get_task_run` (its answer for a dataset
   item is the labelled output). An expected output serves only to judge
   whether an answer is right, and the reviewer must not judge that
-  (decided in the code review of phase 7). The trace folder's `_expected/`
-  files stay readable to the role; the skill tells the reviewer not to
-  open them.
+  (decided in the code review of phase 7). The dispatcher denies the role
+  the trace folder's `_expected/` files, for each agent CLI
+  (`dispatch.run_fence.denied_trace_reads`). The skill also tells the
+  reviewer not to open them.
 
 ### 4.4 The skill's procedure
 
@@ -387,6 +388,9 @@ async def find_smell_issues(self, rc_id: str) -> list[IssueView]
   The planner reads the tag `audited_rc_<present rc>` to know which are
   about the present baseline. A smell that the new review does not find is
   not closed by code: lifecycle writes stay with the existing rules.
+  (Changed after V1: code closes a smell issue of an earlier baseline that
+  the new baseline no longer shows. `docs/architecture.md`, section 18.6,
+  has the rule.)
 
 Two places that treat an issue with no eval binding as a missing eval get
 the same exclusion that the audit issues have:

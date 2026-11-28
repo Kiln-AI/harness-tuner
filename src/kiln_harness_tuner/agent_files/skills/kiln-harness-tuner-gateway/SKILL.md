@@ -66,8 +66,8 @@ under that cap:
   OpenCode, `Read` only). Your role
   has an explicit read grant on that folder. You cannot write it; only the
   gateway does.
-- **A list comes in pages.** `get_train_results` and `get_train_expected`
-  give one page per call. When `next_offset` is not null, call again with
+- **A list comes in pages.** `get_train_results`, `get_train_expected` and
+  `get_failure_cards` give one page per call. When `next_offset` is not null, call again with
   `offset=next_offset`. A page also ends early when the next row would take
   the answer over the cap.
 - **Any other answer over the cap comes in pieces.** The answer is then
@@ -110,7 +110,11 @@ the expected output) over the run config's folder with line numbers, then
 `Read` the trace from a few lines above the hit. For a cost or speed
 question, read `_stats.md` first. It lists per item the turns, the tool
 calls, the tool errors, the tokens and the cost, and per tool the calls,
-errors and result sizes. `_stats.json` has the per-turn tokens
+errors and result sizes. `_stats.json` has for each item the largest count
+of one same call for each tool (`same_call_max`), the largest count of tool
+steps in one turn (`max_tool_steps_in_turn`; a step is one model call that
+asks for tools) and the skills opened
+(`skills_opened`). It has the per-turn tokens
 (`turn_usage`) when the stored trace carries them. Its `usage_source` says
 whether it does (`per_turn`) or only the run total is known
 (`per_run_only`).
@@ -122,7 +126,7 @@ whether it does (`per_turn`) or only the run total is known
 | Operation | Fields | Answer |
 |---|---|---|
 | `ping` | — | `{ok}` — the Kiln server answers (preflight only) |
-| `get_task` | — | name, description, instruction, thinking_instruction, requirements, input/output JSON schemas |
+| `get_task` | — | name, description, instruction, thinking_instruction, requirements, input/output JSON schemas, `turn_mode` (`single_turn` or `multiturn`) |
 | `list_run_configs` | — | every run config: id, name, description, model, provider, thinking level, prompt id, tools, properties, and the frozen prompt it runs with (`prompt`) |
 | `get_run_config` | `id` | one run config |
 | `list_prompts` | — | the task's saved prompts, with their text |
@@ -248,12 +252,79 @@ mcp__kiln_harness_tuner_gateway__list_providers(include_not_available=true)
 | `get_eval_config` | `eval_id`, `eval_config_id` | the judge: type, model, properties (its prompt or steps) |
 | `list_specs` / `get_spec` | — / `id` | specs: name, definition, priority, status, tags, eval id |
 | `get_train_results` | `eval_id`, `run_config_id`, `item_ids?`, `limit?` (≤500, default 100), `offset?` | the run config's stored results on the eval's TRAIN items, one page: per item the scores, cost, latency, `output_preview` (the first 300 characters), `skipped_reason` when the run was skipped rather than scored, `trace_path` and `trace_summary`; plus `dropped` (rows not provably train), `total`, `next_offset`, `stats_path` (the run config's `_stats.md`) and `traces_dir` |
+| `get_failure_cards` | `eval_id`, `run_config_id`, `item_ids?` (≤200), `limit?` (≤50, default 10), `offset?` | one card for each TRAIN item the run config fails on the eval, one page: see "Failure cards" below |
 
 `get_train_results` always reads split `train` and the eval's current
 (default) config — you never name a split or a config. Each call writes
 the trace file of every train row it matched (all pages, not only the one
 it returns) and rebuilds the run config's `_stats` files. A file whose
 row changed is written again; the others are left as they are.
+
+### Failure cards
+
+A score alone does not say what to change. `get_failure_cards` gives one
+card for each train item that a run config fails on an eval. Start from
+the cards when you look for what to fix. Read a trace file when a card is
+not enough.
+
+A card has these parts:
+
+| Part | Field | Who makes it |
+|---|---|---|
+| The input | `input` | code, from the stored result |
+| The output | `output` | code, from the stored result |
+| What was expected | `expected` (the item's reference, as JSON text) and `judge_reason` (what the judge wrote, when the row has it) | code |
+| A matching success | `matching_success`: `item_id`, `match`, `input`, `output`, `trace_path` | code |
+| The step that lost it | `lost_at` | a reader |
+| The kind of failure | `failure_kind`, and `failure_pattern` | a reader |
+| A defect outside the harness | `defect_ids` and `blocked_by_defect` | code, from the open `external_defect` records |
+
+It also has `item_id`, `scores`, `failed_scores` (the scores that fail),
+`trace_path` and `trace_summary`.
+
+- **Each text is its first part.** `clipped` names the texts that are cut
+  (`input`, `output`, `expected`, `judge_reason`). The trace file has the
+  whole input and output, and `get_train_expected` has the whole reference.
+- **A matching success is an item of the same kind that the same run
+  config passes on the same eval.** `match` says how code chose it, in
+  this order: `same expected output`; `shares tags: …` (tags that not
+  every item has); `closest input (word overlap …)`. It is null when the
+  run config passes no item. Compare its trace with the failing trace:
+  the first place where they differ is often the step that lost the item.
+- **The reader's parts are null until a reader writes them.** The
+  analyzer writes a note for each failing item that it read on a
+  candidate, and the planner for each failing item that it read on the
+  baseline (`failure_notes` in what they return). `read_by` names the
+  role. `read_on_run_config_id` names the run config whose trace the
+  reader read: when it is not the run config of the card, the note is
+  about the same item on another run config, so check it against this
+  trace before you use it. `failure_kind` is `config`, `eval_data`,
+  `judge`, `environment` or `noise`. A reader that read the trace of
+  another run config than the one it was asked about names it in the
+  note's `run_config_id`.
+- **Pass and fail.** An item fails when a score with a direction is under
+  half of its range, in the good direction. An `informational` score and a
+  custom score are not read. A row with no score that code can read is
+  counted in `unscored`, and has no card. Several stored rows of one item
+  are replicates: a card reads the mean of their scores, as the
+  measurement engine does, and a skipped row is not a score.
+- **A defect outside the harness.** `defect_ids` names the open defect
+  records (`record_external_defect`) that list the item. When
+  `blocked_by_defect` is `true`, one of them says that no harness change
+  can make the item pass: do not target it. A card of such an item can
+  still have no note, or a note of another kind: the record is the
+  evidence. When the read of the records fails, the fields are empty.
+
+The page has `cards`, `failed`, `passed`, `unscored`, `dropped`, `kinds`
+(the failing items by `failure_kind`, with `unread` for an item with no
+note), `not_failed` (items you named that do not fail), `total`, `offset`,
+`next_offset` and `traces_dir`. Like `get_train_results`, a call writes the
+trace file of every train row of the run config on the eval.
+
+```
+mcp__kiln_harness_tuner_gateway__get_failure_cards(eval_id="424242100001",
+    run_config_id="424242100003", limit=10)
+```
 
 ### Items, drives and runs
 
@@ -286,11 +357,46 @@ tag or the `baseline` tag. They also refuse any change to the `baseline`
 record. Only the loop's code writes these records. The `memory` skill says
 what to write.
 
+**A defect outside the harness** (batch_plan, analyze_experiment_results).
+A tool that returns wrong data, stale data, or a quota is a defect that no
+change to the harness can fix. Record it with its own operation, not with
+`memory_create`:
+
+| Operation | Fields | Answer |
+|---|---|---|
+| `record_external_defect` | `source` (the tool, by its name in the run config, or the data source), `kind` (`broken_tool`, `stale_data`, `quota` or `other`), `seen` (20 to 600 characters: the call, what came back, what a correct answer needs), `checked` (20 to 400: how you told it from a harness problem), `item_ids` (1 to 20 train items whose traces show it), `blocked_item_ids` (the items of `item_ids` that no harness change can make pass; `[]` when a harness change can still make each one pass), `rc_ids?`, `issue_ids?` (the issues whose failing items it explains), `harness_can_still?` | the record: `id`, `overview`, `merged`, its `item_ids`, `blocked_item_ids` and `eval_ids`, and `not_kept` |
+
+```json
+{"source": "lookup_order", "kind": "broken_tool",
+ "seen": "lookup_order answers HTTP 500 for every order id that starts with 9. The expected answer needs the order status.",
+ "checked": "The arguments match the tool's schema. The same call fails on the baseline and on the candidate, and on two runs.",
+ "item_ids": ["424242000111", "424242000112"],
+ "blocked_item_ids": ["424242000111", "424242000112"],
+ "rc_ids": ["424242100003"], "issue_ids": ["424242300001"]}
+```
+
+- `item_ids` are train items only. Another id is refused.
+- An open record of the same `source` and `kind` is not written again:
+  your report is added to it, and `merged` is `true`. A record keeps at
+  most 30 item ids, the blocked ones first; `not_kept` names the items of
+  your report that it could not keep.
+- Code reads the record back. The planner gets every open record in
+  `external_defects`. Code removes the `blocked_item_ids` from the
+  `target_items` of each later fix arm. The report names each record for
+  the owner, with your `seen` text and the items.
+- No operation changes or closes a defect record: `memory_create` refuses
+  the tag `external_defect`, and `memory_update` refuses such a record. The
+  owner resolves it after the fix.
+- The playbook `references/playbooks/a-defect-outside-the-harness.md`
+  of the `kiln-harness-tuner-knowledge` skill says how to tell such a
+  defect from a harness problem. Follow it before you record one.
+
 ### Building a candidate
 
 | Operation | Fields | Answer |
 |---|---|---|
-| `create_run_config` | `name`, `description?`, `run_config_properties`, `provenance?` | the new run config, with `notes` and with `carried_properties`: the parent's properties that you left out and that the tuner does not set itself, copied from the parent. Name the parent in `provenance.derived_from_ids` (for a merge, the baseline first): a request with no run config there is refused. Also refused when its model or provider is outside the run's model policy, when it is not a `kiln_agent` config, when it breaks the owner's tool lock (it drops, replaces or wraps a locked tool), when it adds a Kiln state tool that the baseline run config does not have (below), when its `structured_output_mode` cannot run (below), or when it changes `max_output_tokens`, `seed`, `frequency_penalty`, `presence_penalty` or `openrouter_routing` from the parent's value: these are not levers yet. On another model or provider you may unset one of them (`null`). On OpenRouter you may add `openrouter_routing.zero_data_retention: true`, and you may not drop it |
+| `create_run_config` | `name`, `description?`, `run_config_properties`, `provenance?` | the new run config, with `notes` and with `carried_properties`: the parent's properties that you left out and that the tuner does not set itself, copied from the parent. Name the parent in `provenance.derived_from_ids` (for a merge, the baseline first): a request with no run config there is refused. Also refused when its model or provider is outside the run's model policy, when it is not a `kiln_agent` config, when it breaks the owner's tool lock (it drops, replaces or wraps a locked tool), when it adds a Kiln state tool that the baseline run config does not have (below), when its `structured_output_mode` cannot run (below), or when it changes `max_output_tokens`, `seed`, `frequency_penalty`, `presence_penalty` or `openrouter_routing` from the parent's value: these are not levers yet. On another model or provider you may unset one of them (`null`). On OpenRouter you may add `openrouter_routing.zero_data_retention: true`, and you may not drop it. `run_config_properties.input_transform` is null or `{"type": "jinja", "template": "…"}`: any other shape is refused, and so is a template that Kiln does not compile. On a multi-turn task a NEW input transform is refused. A NEW template that fails to render on a train input is refused too, with the item and the error. An input transform that a run config of the task already has is accepted on any task. A request that leaves `input_transform` out keeps the parent's (it is in `carried_properties`); `null` removes it |
+| `validate_input_transform` | `template` (at most 20,000 characters), `item_id?` (a train item) | `valid` (Kiln compiles the Jinja template), `error` (the compile error), `applies` (`false` on a multi-turn task, with a `note`). When it is valid and applies, code renders it on every train input: `train_items_rendered`, `render_failure_count`, `render_failures` (at most 5: `item_id`, `error`), and `sample` — the first user message the model would read for `sample_item_id` (`item_id`, else the first item that renders), clipped at 4,000 characters. It makes no run config and calls no model. A `note` says when nothing was rendered |
 | `rename_run_config` | `id`, `name` | the renamed config |
 | `create_prompt` | `name`, `prompt`, `chain_of_thought_instructions?`, `description?`, `provenance?` | the new prompt |
 | `list_code_tools` / `get_code_tool` | — / `id` | code tools, with their code |
@@ -304,6 +410,10 @@ what to write.
 | `list_rag_configs` / `get_rag_config` | — / `id` (the RAG config id or its `kiln_tool::rag::` tool id) | a RAG search tool's config: its tool name and description, the document tags it indexes, and each stage (extractor, chunker, embedding, vector store, reranker) with its model and settings |
 | `rag_search` | `id`, `query` | the chunks the RAG search tool returns for `query`: the same retrieval a model's call gets. Each search is one embedding call, which `--budget-usd` does not count: search only to answer a specific question |
 | `list_documents` | — | the project's document library: name, description, kind, tags, file name, type and size. Not the text: the text reaches you as `rag_search` chunks |
+| `list_rag_parts` | — | what a new RAG config can be made from: the project's extractor, chunker, embedding, vector store (search type) and reranker configs, each with its `id`, the RAG configs that use it and, for an extractor, `extracted_documents` and whether the model policy allows its model (`allowed`, `note`); the embedding and reranker models that Kiln offers, each with `allowed` and, when refused, the reason in `note`; the library's `document_tags`; and the limits `max_created_per_run`, `created_this_run` and `index_max_bytes` |
+| `create_rag_config` | `name`, `tool_name` (lower case, digits and `_`), `tool_description` (128 characters at most), `extractor_config_id`, one of `chunker_config_id` / `new_chunker`, one of `embedding_config_id` / `new_embedding`, one of `vector_store_config_id` / `new_search`, at most one of `reranker_config_id` / `new_reranker`, `tags?`, `description?`, `provenance?` | a new RAG config, indexed: its `tool_id` (`kiln_tool::rag::<id>`), the config, `created_parts`, the `index` state, `paid_documents` and `paid_bytes` (what the index sent to the embedding model) and the `document_check` line. `new_chunker`: `chunker_type` `fixed_window` with `chunk_size` and `chunk_overlap`, or `semantic` with `buffer_size` and `breakpoint_percentile_threshold`. `new_embedding`: `model_provider_name`, `model_name`, `dimensions?`. `new_search`: `store_type` (`lancedb_fts`, `lancedb_hybrid` or `lancedb_vector`) and `similarity_top_k`. `new_reranker`: `model_provider_name`, `model_name`, `top_n`. The refusals are listed under this table |
+| `index_rag_config` | `id` | runs the index of a RAG config that this run created again, and gives its state. Use it when a create answers `index.complete: false` |
+| `archive_rag_config` | `id`, `archived?` | archives a RAG config that this run created and that no run config attaches |
 | `get_kiln_task_tool` | `id` (`kiln_task::<id>` or the tool server id) | the Kiln task a task tool calls: the task's instruction and requirements, the run config the tool uses and its prompt (a saved or frozen prompt; a generator prompt such as few-shot is named in `note`, not shown, because it is built from stored runs). Never that task's runs or evals |
 
 A skill is installed with the skill installer tool, not the gateway.
@@ -346,6 +456,30 @@ tool, and use the subject task's own tools.
   parent's mode and the new pair has another one. A named mode is kept:
   the note is information.
 
+`create_rag_config` makes every check before it writes. It is refused when:
+
+- the run already created `max_created_per_run` RAG configs;
+- the extractor config is not in the project. The gateway creates no
+  extractor config and starts no extraction;
+- a document to index has no extraction for the extractor config;
+- the extractor, embedding or reranker model is outside the model policy,
+  and no RAG config that existed before this run uses it in that role.
+  The documents and every search query are sent to these models;
+- the index would send more than `index_max_bytes` of extracted text to
+  the embedding model. A document that already has embeddings for the same
+  extractor, chunker and embedding config is not counted: Kiln uses them
+  again;
+- a document to index holds the whole input of an eval item of the task,
+  or the check cannot read every document. The refusal names the
+  documents, never the item.
+
+The index is paid work that `--budget-usd` does not count: Kiln reports no
+cost for an embedding call. `create_run_config` and `run_task` refuse a
+`kiln_tool::rag::` tool that is not a RAG config of the project, that
+searches a document that holds an eval item's input, or that this run
+created and whose index is not complete. `rag_search` refuses a RAG config
+whose documents hold an eval item's input.
+
 ### Building an eval (eval_build)
 
 Eval building is experimental and off by default. The loop starts an
@@ -379,10 +513,10 @@ shows the train items only. Read results with `get_train_results` after
 |---|---|
 | preflight | `ping` |
 | describe_eval | `get_task`, `list_evals`, `get_eval`, `get_eval_config`, `list_specs`, `get_spec` |
-| batch_plan | reading the task, models and providers, reading the evals, `get_train_results`, `get_train_expected`, the artifact reads (code tools, skills, tool definitions, RAG, documents, Kiln task tools), memory |
-| create_experiment_rc | batch_plan's, plus `list_train_items`, `get_task_run`, `run_task`, `create_run_config`, `rename_run_config`, `create_prompt`, the code-tool writes, `archive_code_tool`, `archive_skill` |
-| probe | reading the task, models and providers, `list_train_items`, `get_train_expected`, `run_task`, `get_task_run`, `create_run_config`, the code-tool writes, the artifact reads, memory (no update) |
-| analyze_experiment_results | reading the task and the evals, `get_train_results`, `get_train_expected`, `get_task_run`, the artifact reads, memory |
+| batch_plan | reading the task, models and providers, reading the evals, `get_train_results`, `get_train_expected`, `get_failure_cards`, the artifact reads (code tools, skills, tool definitions, RAG, documents, Kiln task tools), memory, `record_external_defect` |
+| create_experiment_rc | batch_plan's without `record_external_defect`, plus `list_train_items`, `get_task_run`, `run_task`, `create_run_config`, `validate_input_transform`, `rename_run_config`, `create_prompt`, the code-tool writes, `archive_code_tool`, `archive_skill`, `create_rag_config`, `index_rag_config`, `archive_rag_config` |
+| probe | reading the task, models and providers, `list_train_items`, `get_train_expected`, `run_task`, `get_task_run`, `create_run_config`, `validate_input_transform`, the code-tool writes, the artifact reads, memory (no update) |
+| analyze_experiment_results | reading the task and the evals, `get_train_results`, `get_train_expected`, `get_failure_cards`, `get_task_run`, the artifact reads, memory, `record_external_defect` |
 | promote_best | `get_task`, `list_run_configs`, `list_evals`, `get_eval`, memory reads, `get_val_summary`, `compute_statistics` |
 | report_writer | `get_task`, `list_run_configs`, `list_evals`, memory reads, `get_val_summary` |
 | eval_build | `get_task`, `list_run_configs`, reading the evals, `get_train_results`, memory, the eval-build operations, the code-tool writes |

@@ -11,14 +11,17 @@ from fake_dispatcher import ok
 from pydantic import ValidationError
 from test_baseline_review import finding, reviewing_ctx
 
-from kiln_harness_tuner.memory_schema import CONTENT_MAX_CHARS, MemoryRecord
+from kiln_harness_tuner.memory_schema import (
+    CONTENT_MAX_CHARS,
+    OWNER_QUESTION_TAG,
+    MemoryRecord,
+)
 from kiln_harness_tuner.orchestrator import orchestrate
 from kiln_harness_tuner.owner_questions import (
     AFTER_WAVE_1,
     LEFT_FOR_LATER,
     NO_DISPLAY,
     OWNER_ANSWER_WAIT_SECS,
-    OWNER_QUESTION_TAG,
     OWNER_QUESTIONS_MAX,
     OwnerReplies,
     OwnerReply,
@@ -464,3 +467,41 @@ async def test_the_report_shows_the_question_options_and_answer():
         "- Answer: **The skill wins**, from the owner in this run, 2026-07-22." in text
     )
     assert "remove `OPEN: `" not in text
+
+
+# ---- the smell's issue after a promotion (the closing rule) ----
+
+
+def test_code_alone_never_closes_a_conflicting_requirements_issue():
+    """The smell has no code detector and an agent reads it, so only a done
+    review that reads the issue again and does not see it closes it."""
+    from kiln_harness_tuner.schemas import BaselineReview, SmellIssueCheck
+    from kiln_harness_tuner.smells.detectors import DETECTORS
+    from kiln_harness_tuner.smells.run import (
+        _smells_for_a_reader,
+        earlier_issue_verdict,
+    )
+
+    smell = "conflicting-requirements"
+    assert not [d for d in DETECTORS if d.smell == smell]
+    readers = _smells_for_a_reader()
+    assert smell in readers
+
+    def verdict(review, check=None):
+        return earlier_issue_verdict(
+            smell,
+            detections=[],
+            sure_detectors={d.id for d in DETECTORS},
+            readers=readers,
+            review=review,
+            check=check,
+        )
+
+    for status in ("off", "skipped", "failed"):
+        who, _ = verdict(BaselineReview(rc_id="rc_2", status=status))
+        assert who is None
+    done = BaselineReview(rc_id="rc_2", status="done")
+    assert verdict(done)[0] is None
+    assert verdict(done, SmellIssueCheck(issue_id="m1", shows=None))[0] is None
+    assert verdict(done, SmellIssueCheck(issue_id="m1", shows=True))[0] is None
+    assert verdict(done, SmellIssueCheck(issue_id="m1", shows=False))[0] == "review"

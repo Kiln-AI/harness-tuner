@@ -229,6 +229,7 @@ KIND_WORDS = {
     "eval": "eval build",
     "measure": "measure",
     "remeasure": "re-measure",
+    "repeat": "repeat",
 }
 # What a card's title says after the item id, per kind (functional spec
 # 7.6): a fix names its target eval.
@@ -238,12 +239,14 @@ FINDINGS = {
     "judge_copy": "copied text found",
     "generality": "train item text found",
     "reference_check": "names what it does not attach",
+    "growth": "adds too much text",
 }
 REBUILD_UNKNOWN = "a check found a problem"
 FINDING_LOG = {
     "judge_copy": "copied judge text",
     "generality": "train item text leaked into the change",
     "reference_check": "names a skill or tool it does not attach",
+    "growth": "adds more harness text than the growth limit allows",
 }
 
 
@@ -289,6 +292,11 @@ def remeasure_text(rc: str) -> str:
     return f"Complete the measurement of {rc}"
 
 
+def repeat_text(rc: str, max_items: object = None) -> str:
+    size = f"{max_items} train items" if max_items else "its stored train items"
+    return f"Measure {rc} again on {size}"
+
+
 def val_progress(done: int, total: int) -> str:
     return f"{done} of {total} val items"
 
@@ -332,6 +340,7 @@ DETAIL_KINDS = {
     "eval": "New eval",
     "measure": "Measure",
     "remeasure": "Re-measure",
+    "repeat": "Repeat",
 }
 WILDCARD = "wildcard"
 CODE_PROBE = "answered by code"
@@ -594,6 +603,8 @@ def _same(text: str, tone: Tone, glyph: str) -> Verdict:
 SUCCESS_GATE = _same("Train success · checking validation set", "success", "●")
 SUCCESS = _same("Success", "success", "●")
 NO_WIN = _same("No win", "muted", "○")
+# Too few items differ for a win or a loss (`kiln_harness_tuner.thin_evidence`).
+UNVERIFIED = _same("Unverified: too few items differ", "muted", "○")
 NOT_REPRODUCED = _same("Not reproduced", "muted", "○")
 REPRODUCED = _same("Reproduced", "success", "✓")
 EVAL_BUILT = _same("Eval built", "success", "✓")
@@ -768,7 +779,12 @@ LOG_GLYPHS: dict[str, tuple[str, Tone]] = {
 }
 START_DIVIDER = "start"
 UI_ERROR = "The display skipped an event it could not read; details in the run log"
-MEMORY_KINDS = {"lesson": "Lesson", "dead_end": "Dead end", "issue": "New issue"}
+MEMORY_KINDS = {
+    "lesson": "Lesson",
+    "dead_end": "Dead end",
+    "issue": "New issue",
+    "external_defect": "Defect outside the harness",
+}
 
 
 # ---- the labels the widgets draw around the views ----

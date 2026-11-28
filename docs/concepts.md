@@ -97,7 +97,7 @@ planner, the tripwire or a provider quota or auth error ends the run.
 one-line headline, a summary of what it considered and rejected, and any open
 questions it wants a person to answer later.
 
-**Item.** One unit of work in a wave. Five types:
+**Item.** One unit of work in a wave. Six types:
 
 | Type | What it does | Agents |
 |---|---|---|
@@ -105,6 +105,7 @@ questions it wants a person to answer later.
 | `eval_only` | commission a new eval for an issue that has none (experimental, off by default: `--experimental-eval-building`) | eval build |
 | `measure_issue_baseline` | run an existing eval against the baseline to settle whether an `UNMEASURED:` issue is real | none — code |
 | `remeasure` | complete an existing run config's measurement where coverage was lost | none — code |
+| `repeat` | measure an existing run config again on train items it has stored rows for, to see the noise | none — code |
 | `probe` | answer one yes/no question about a mechanism | code, or a short agent session |
 
 An `experiment` item carries one of two kinds of **work**, and the distinction
@@ -201,12 +202,13 @@ why a crashed run loses spend but not knowledge.
 | `constraint` | project | an open question for a person, and its re-ask condition |
 | `lesson` | project | something learned about this world, or about working in it |
 | `dead_end` | task | an approach ruled out, with the conditions under which it is dead |
+| `external_defect` | task | a defect outside the harness (a broken tool, stale data, a quota), with the train items that show it; no experiment can fix it, and the report names it |
 
 The memory API has no structured fields beyond tags, so state is encoded in
 text by convention: lifecycle prefixes on an issue's overview (`UNMEASURED:`,
 `UNMEASURABLE:`, `FIXED:`, `WONT_FIX:`) and state suffixes on an experiment's
-(`— RUNNING`, `— FAILED`, `— ABANDONED`, `— PROMOTED`, `— REJECTED AT VAL`,
-`— HELD`). One module owns those strings, so there is one writer and one
+(`— RUNNING`, `— REFUTED`, `— UNVERIFIED`, `— FAILED`, `— ABANDONED`,
+`— PROMOTED`, `— REJECTED AT VAL`, `— HELD`). One module owns those strings, so there is one writer and one
 parser. Overviews are capped at `OVERVIEW_MAX_CHARS` and content at
 `CONTENT_MAX_CHARS`, both enforced by the API.
 

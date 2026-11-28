@@ -10,9 +10,9 @@ the splits:
 - every answer is re-built into the gateway's own models (`models.project`),
   field by field;
 - a WRITE is validated before Kiln sees it: run configs against the model
-  policy, drives and eval jobs on train items only, memory in the two
-  scopes and never with the `val` or `baseline` tag, new evals with splits
-  the gateway assigns;
+  policy and the input transform rules, drives and eval jobs on train
+  items only, memory in the two scopes and never with the `val` or
+  `baseline` tag, new evals with splits the gateway assigns;
 - no code tool allowlist and no new run config gets a tool that reads or
   writes Kiln's own state (`STATE_TOOL_KINDS`), except a run config that
   keeps one the baseline run config already has.
@@ -38,21 +38,44 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from kiln_harness_tuner import memory_schema, output_modes
-from kiln_harness_tuner.gateway import model_info
+from kiln_harness_tuner import memory_schema, output_modes, rag_lever
+from kiln_harness_tuner.failure_notes import load_notes, note_for
+from kiln_harness_tuner.gateway import failure_cards, model_info
 from kiln_harness_tuner.gateway import models as m
 from kiln_harness_tuner.gateway.errors import GatewayError
 from kiln_harness_tuner.gateway.trace_files import TraceWriter, summary_line, traces_dir
 from kiln_harness_tuner.gateway.trainset import TrainSet, held_out_by_name
+from kiln_harness_tuner.input_transform import (
+    MULTI_TURN_REFUSAL,
+    RENDER_FAILURES_SHOWN,
+    TRANSFORM_KEY,
+    RenderReport,
+    render_on_inputs,
+    transform_of,
+    transform_problem,
+)
 from kiln_harness_tuner.job_drives import (
+    MULTI_TURN_MODE,
     EvalJobDriver,
     openenv_tool_parts,
     run_config_tool_ids,
 )
-from kiln_harness_tuner.kiln import JOB_WAIT_MARGIN_SECS, KilnAPIError, KilnError
-from kiln_harness_tuner.memory_schema import RecordKind
+from kiln_harness_tuner.kiln import (
+    JOB_WAIT_MARGIN_SECS,
+    KilnAPIError,
+    KilnError,
+    KilnTransportError,
+)
+from kiln_harness_tuner.kiln_names import kiln_name
+from kiln_harness_tuner.memory_schema import (
+    OWNER_QUESTION_TAG,
+    DefectRecord,
+    RecordKind,
+    defect_is_resolved,
+)
 from kiln_harness_tuner.model_catalog import Catalog
 from kiln_harness_tuner.model_policy import ModelPolicy
+from kiln_harness_tuner.rag_lever import RAG_TOOL_PREFIX
 from kiln_harness_tuner.rc_inherit import FROZEN_KEYS, InheritError, inherit
 from kiln_harness_tuner.restrictions import (
     CODE_TOOL_PREFIX,
@@ -61,7 +84,6 @@ from kiln_harness_tuner.restrictions import (
 )
 
 Call = Callable[..., Awaitable[Any]]
-RAG_TOOL_PREFIX = "kiln_tool::rag::"
 KILN_TASK_TOOL_PREFIX = "kiln_task::"
 # The tools that read or write Kiln's own state, not the subject task's
 # world. Kiln's memory tools (`kiln_tool::memory::<operation>`) read and
@@ -112,6 +134,12 @@ RC_PROP_KEYS = (
     "skills_config",
     "input_transform",
 )
+# The properties a new run config does NOT take from its parent when the
+# request leaves them out (`rc_inherit.inherit`): the tuner sets each one.
+# The input transform is carried: on every lever but its own, an arm keeps
+# the parent's template, and an agent that forgets to copy it must not drop
+# it with no message. An explicit null removes it.
+MANAGED_RC_PROPS = tuple(k for k in RC_PROP_KEYS if k != TRANSFORM_KEY)
 
 
 NOT_TRAIN = (
@@ -147,6 +175,15 @@ OPENENV_LIST_TIMEOUT_SECS = 45.0
 TRAIN_EVAL_WAIT_TIMEOUT_SECS = 600.0
 # How many over-cap answers a gateway process keeps for `get_answer_part`.
 KEPT_ANSWERS = 16
+# A defect record has one writer, so that code can read every one back. Its
+# owner resolves it; no agent does.
+DEFECT_WRITE_REFUSED = (
+    "an `external_defect` record is written by record_external_defect only,"
+    " and no operation changes one: its owner resolves it"
+)
+# The page size of the defect-record listing, and of each `/by_ids` read
+# (ids go in the query string, so a long list is read in parts).
+DEFECT_PAGE_SIZE = 50
 
 
 @dataclass
@@ -335,8 +372,10 @@ def _scope_ok(scope: str, state: State) -> None:
 
 
 def _code_tags_refused(tags: list[str]) -> None:
-    """Refuse a memory write that carries a tag only loop code writes."""
-    for tag in (VAL_MEMORY_TAG, BASELINE_MEMORY_TAG):
+    """Refuse a memory write that carries a tag only loop code writes. An
+    `owner_question` record holds the owner's answer, which each planner
+    reads as owner guidance, so an agent must not write one."""
+    for tag in (VAL_MEMORY_TAG, BASELINE_MEMORY_TAG, OWNER_QUESTION_TAG):
         if tag in tags:
             raise GatewayError(f"the `{tag}` tag is written by the loop's code only")
 
@@ -420,6 +459,9 @@ class Gateway:
         # Each OpenEnv server's tool list, read once per process: a list is a
         # new connection to the server and a fresh read of its metadata.
         self._openenv_lists: dict[str, list[dict[str, Any]]] = {}
+        # The document check's block for each RAG config, once per process:
+        # a RAG config never changes.
+        self._rag_blocks: dict[str, str | None] = {}
 
     def _writer(self) -> TraceWriter | None:
         root = self.s.trace_root
@@ -611,40 +653,22 @@ class Gateway:
         trace. A row that is not provably train is dropped before anything
         is written: no val or test record reaches a file. Rows come in pages
         (`offset`, `limit`), and a page also ends at the answer cap."""
-        eval_def = await self.call("GET", f"{self.s.base}/evals/{req.eval_id}") or {}
-        config_id = eval_def.get("current_config_id")
-        if not config_id:
-            raise GatewayError(f"eval {req.eval_id} has no current eval config")
-        response = await self.call(
-            "GET",
-            f"{self.s.base}/evals/{req.eval_id}/eval_config/{config_id}"
-            f"/run_config/{req.run_config_id}/results",
-            query_params={"split": "train"},
+        _eval_def, config_id, train_rows, dropped = await self._train_rows(
+            req.eval_id, req.run_config_id
         )
-        train = self.s.train_items(req.eval_id)
         wanted = set(req.item_ids) if req.item_ids else None
         writer = self._writer()
-        rows: list[m.TrainResultRow] = []
-        dropped = 0
-        for raw in (
-            _rows(response, "results")
-            if isinstance(response, dict)
-            else _rows(response)
-        ):
-            row = _flatten(raw)
-            item = _item_of(row)
-            if item is None or item not in train:
-                dropped += 1
-                continue
-            if wanted is not None and item not in wanted:
-                continue
-            rows.append(self._result_row(req, str(config_id), item, row, writer))
+        rows: list[m.TrainResultRow] = [
+            self._result_row(req, config_id, item, row, writer)
+            for item, row in train_rows
+            if wanted is None or item in wanted
+        ]
         stats_path = None
         if writer is not None and rows:
             stats_path = str(writer.write_stats(req.run_config_id)[1])
         page = m.TrainResults(
             eval_id=req.eval_id,
-            eval_config_id=str(config_id),
+            eval_config_id=config_id,
             run_config_id=req.run_config_id,
             dropped=dropped,
             total=len(rows),
@@ -656,6 +680,205 @@ class Gateway:
             page, rows[req.offset : req.offset + req.limit], req.offset, len(rows)
         )
         return page
+
+    async def _train_rows(
+        self, eval_id: str, run_config_id: str
+    ) -> tuple[dict[str, Any], str, list[tuple[str, dict[str, Any]]], int]:
+        """The eval's definition, its current config id, the run config's
+        stored rows on the eval's TRAIN items as `(item id, row)`, and the
+        count of rows dropped because they are not provably train. Split
+        `train` and the eval's current config, always."""
+        eval_def = await self.call("GET", f"{self.s.base}/evals/{eval_id}") or {}
+        config_id = eval_def.get("current_config_id")
+        if not config_id:
+            raise GatewayError(f"eval {eval_id} has no current eval config")
+        response = await self.call(
+            "GET",
+            f"{self.s.base}/evals/{eval_id}/eval_config/{config_id}"
+            f"/run_config/{run_config_id}/results",
+            query_params={"split": "train"},
+        )
+        train = self.s.train_items(eval_id)
+        rows: list[tuple[str, dict[str, Any]]] = []
+        dropped = 0
+        for raw in (
+            _rows(response, "results")
+            if isinstance(response, dict)
+            else _rows(response)
+        ):
+            row = _flatten(raw)
+            item = _item_of(row)
+            if item is None or item not in train:
+                dropped += 1
+                continue
+            rows.append((item, row))
+        return eval_def, str(config_id), rows, dropped
+
+    async def get_failure_cards(self, req: m.FailureCardsRequest) -> m.FailureCards:
+        """One card for each TRAIN item the run config fails on the eval
+        (`failure_cards`): the input, the output, the expected output, the
+        judge's reason, a matching success, and the reader's note when a
+        reader left one (`failure_notes`). Train rows only, as
+        `get_train_results`: the trace file of every train row is written,
+        and a card gives the path. An item asked for by id that is not a
+        train item of the eval is refused by name."""
+        train = self.s.train_items(req.eval_id)
+        if req.item_ids:
+            refused = [i for i in req.item_ids if i not in train]
+            if refused:
+                raise GatewayError(f"{NOT_TRAIN} Refused: {', '.join(refused[:10])}.")
+        eval_def, config_id, train_rows, dropped = await self._train_rows(
+            req.eval_id, req.run_config_id
+        )
+        specs = failure_cards.score_specs(eval_def)
+        docs = self._train_docs_on_disk()
+        writer = self._writer()
+        results = m.TrainResultsRequest(
+            eval_id=req.eval_id, run_config_id=req.run_config_id
+        )
+        views: dict[str, m.TrainResultRow] = {}
+        raw: dict[str, dict[str, Any]] = {}
+        scored: dict[str, failure_cards.Scored] = {}
+        failed_scores: dict[str, list[str]] = {}
+        unscored = 0
+        # One record for each item: replicate rows fold into the mean of
+        # their scores, as the measurement engine folds them
+        # (`analysis._runs_by_item`), and a skipped row is not a score.
+        for item, row in failure_cards.fold_rows(train_rows):
+            view = self._result_row(results, config_id, item, row, writer)
+            passed, failed = failure_cards.verdict(view.scores, specs)
+            if passed is None or view.skipped_reason:
+                unscored += 1
+                continue
+            views[item], raw[item], failed_scores[item] = view, row, failed
+            text = row.get("input") if isinstance(row.get("input"), str) else None
+            scored[item] = failure_cards.scored_row(item, passed, text, docs.get(item))
+        if writer is not None and train_rows:
+            writer.write_stats(req.run_config_id)
+        passes = [s for s in scored.values() if s.passed]
+        failures = sorted(i for i, s in scored.items() if not s.passed)
+        ignored = failure_cards.common_tags(scored.values()) | {
+            t
+            for s in scored.values()
+            for t in s.tags
+            if held_out_by_name(t) or t in self.s.train.heldout_tags
+        }
+        notes = load_notes(self.s.run_dir)
+        noted = {
+            i: note_for(notes, req.eval_id, i, req.run_config_id) for i in failures
+        }
+        kinds: dict[str, int] = {}
+        for i in failures:
+            kind = noted[i].kind if noted[i] is not None else failure_cards.UNREAD
+            kinds[kind] = kinds.get(kind, 0) + 1
+        if req.item_ids:
+            asked = list(dict.fromkeys(req.item_ids))
+            every = [i for i in asked if i in set(failures)]
+            not_failed = [i for i in asked if i not in set(failures)]
+        else:
+            every, not_failed = failures, []
+        shown = every[req.offset : req.offset + req.limit]
+        defects = await self._defects_by_item() if shown else {}
+        cards = [
+            self._failure_card(
+                views[i],
+                raw[i],
+                failed_scores[i],
+                docs.get(i),
+                noted[i],
+                failure_cards.matching_success(scored[i], passes, ignored),
+                views,
+                raw,
+            ).model_copy(
+                update={
+                    "defect_ids": defects.get(i, ([], False))[0],
+                    "blocked_by_defect": defects.get(i, ([], False))[1],
+                }
+            )
+            for i in shown
+        ]
+        page = m.FailureCards(
+            eval_id=req.eval_id,
+            eval_config_id=config_id,
+            run_config_id=req.run_config_id,
+            failed=len(failures),
+            passed=len(passes),
+            unscored=unscored,
+            dropped=dropped,
+            kinds=dict(sorted(kinds.items())),
+            not_failed=not_failed,
+            total=len(every),
+            offset=req.offset,
+            traces_dir=str(writer.root) if writer is not None else None,
+        )
+        page.cards, page.next_offset = _fit(page, cards, req.offset, len(every))
+        return page
+
+    @staticmethod
+    def _failure_card(
+        view: m.TrainResultRow,
+        row: dict[str, Any],
+        failed: list[str],
+        doc: dict[str, Any] | None,
+        note: Any,
+        match: tuple[failure_cards.Scored, str] | None,
+        views: dict[str, m.TrainResultRow],
+        raw: dict[str, dict[str, Any]],
+    ) -> m.FailureCard:
+        texts = {
+            "input": (
+                failure_cards.as_text(row.get("input")),
+                failure_cards.INPUT_CHARS,
+            ),
+            "output": (
+                failure_cards.as_text(row.get("output")),
+                failure_cards.OUTPUT_CHARS,
+            ),
+            "expected": (
+                failure_cards.json_text((doc or {}).get("reference")),
+                failure_cards.EXPECTED_CHARS,
+            ),
+            "judge_reason": (
+                failure_cards.as_text(row.get("intermediate_outputs")),
+                failure_cards.JUDGE_REASON_CHARS,
+            ),
+        }
+        shown: dict[str, str | None] = {}
+        clipped: list[str] = []
+        for name, (text, limit) in texts.items():
+            shown[name], cut = failure_cards.clip(text, limit)
+            if cut:
+                clipped.append(name)
+        success = None
+        if match is not None:
+            other, why = match
+            limit = failure_cards.MATCH_TEXT_CHARS
+            success = m.MatchingSuccess(
+                item_id=other.item_id,
+                match=why,
+                input=failure_cards.clip(other.input, limit)[0],
+                output=failure_cards.clip(
+                    failure_cards.as_text(raw[other.item_id].get("output")), limit
+                )[0],
+                trace_path=views[other.item_id].trace_path,
+            )
+        return m.FailureCard(
+            item_id=view.item_id,
+            scores=view.scores,
+            failed_scores=failed,
+            clipped=clipped,
+            failure_kind=note.kind if note is not None else None,
+            lost_at=note.lost_at if note is not None else None,
+            failure_pattern=note.pattern if note is not None else None,
+            read_by=(note.by or None) if note is not None else None,
+            read_on_run_config_id=(note.run_config_id or None)
+            if note is not None
+            else None,
+            matching_success=success,
+            trace_path=view.trace_path,
+            trace_summary=view.trace_summary,
+            **shown,
+        )
 
     def _result_row(
         self,
@@ -921,6 +1144,8 @@ class Gateway:
     async def memory_create(self, req: m.MemoryCreate) -> m.MemoryView:
         _scope_ok(req.scope, self.s)
         _code_tags_refused(req.tags)
+        if RecordKind.EXTERNAL_DEFECT.value in req.tags:
+            raise GatewayError(DEFECT_WRITE_REFUSED)
         row = await self.call(
             "POST", f"{self.s.project}/memories", body=req.model_dump(exclude_none=True)
         )
@@ -937,7 +1162,9 @@ class Gateway:
                 f"memory {req.id} is the `baseline` record: only the loop's code "
                 "writes it"
             )
-        _code_tags_refused(req.tags or [])
+        _code_tags_refused([*current.tags, *(req.tags or [])])
+        if RecordKind.EXTERNAL_DEFECT.value in [*current.tags, *(req.tags or [])]:
+            raise GatewayError(DEFECT_WRITE_REFUSED)
         body = req.model_dump(exclude_none=True, exclude={"id"})
         view = m.project(
             m.MemoryView,
@@ -945,6 +1172,172 @@ class Gateway:
         )
         self.s.record_memory("update", view)
         return view
+
+    async def _open_defect(self, key: str) -> tuple[str, DefectRecord] | None:
+        """The open defect record of this task with this key (source and
+        kind), as its id and its content, or None."""
+        for memory_id, found in await self._open_defects():
+            if found.key == key:
+                return memory_id, found
+        return None
+
+    async def _open_defects(self) -> list[tuple[str, DefectRecord]]:
+        """Every open defect record of this task that code can read, as its
+        id and its content."""
+        scope = f"task::{self.s.task_id}"
+        ids: list[str] = []
+        offset = seen = 0
+        while True:
+            page = (
+                await self.call(
+                    "GET",
+                    f"{self.s.project}/memories",
+                    query_params={
+                        "scope": scope,
+                        "tags": [RecordKind.EXTERNAL_DEFECT.value],
+                        "limit": DEFECT_PAGE_SIZE,
+                        "offset": offset,
+                    },
+                )
+                or {}
+            )
+            rows = _rows(page, "listings")
+            ids += [
+                str(r["id"])
+                for r in rows
+                if r.get("id") and not defect_is_resolved(str(r.get("overview") or ""))
+            ]
+            offset += len(rows)
+            seen += len(rows)
+            # The `matched` bound stops a server that repeats a page.
+            if (
+                not rows
+                or not page.get("remaining")
+                or seen >= int(page.get("matched") or 0)
+            ):
+                break
+        rows = []
+        for start in range(0, len(ids), DEFECT_PAGE_SIZE):
+            rows += _rows(
+                await self.call(
+                    "GET",
+                    f"{self.s.project}/memories/by_ids",
+                    query_params={"ids": ids[start : start + DEFECT_PAGE_SIZE]},
+                )
+            )
+        found: list[tuple[str, DefectRecord]] = []
+        for row in rows:
+            if row.get("scope") != scope:
+                continue
+            if defect_is_resolved(str(row.get("overview") or "")):
+                continue
+            record = DefectRecord.parse(row.get("content"))
+            if record is not None:
+                found.append((str(row["id"]), record))
+        return found
+
+    async def _defects_by_item(self) -> dict[str, tuple[list[str], bool]]:
+        """For each train item that an open defect record names: the ids of
+        those records, and whether one of them blocks the item. Advisory: a
+        read that fails gives no entry, and the cards come back without it,
+        as a card comes back without a reader's note."""
+        try:
+            defects = await self._open_defects()
+        except Exception:  # noqa: BLE001 - a card must not fail on this read
+            return {}
+        by_item: dict[str, tuple[list[str], bool]] = {}
+        for memory_id, record in defects:
+            for item in record.item_ids:
+                ids, blocked = by_item.get(item, ([], False))
+                by_item[item] = (
+                    [*ids, memory_id],
+                    blocked or item in record.blocked_item_ids,
+                )
+        return by_item
+
+    async def record_external_defect(
+        self, req: m.ExternalDefectReport
+    ) -> m.ExternalDefectRecorded:
+        """Write the record of a defect outside the harness, or add this
+        report to the open record of the same source and kind. The format is
+        code's (`memory_schema.DefectRecord`): the planner's input, the
+        planner guard and the report read it back."""
+        train = self.s.train_items()
+        unknown = sorted(set(req.item_ids) - train)
+        if unknown:
+            raise GatewayError(
+                f"not train items: {', '.join(unknown)}. item_ids names train"
+                " items only (list_train_items gives their ids)"
+            )
+        stray = sorted(set(req.blocked_item_ids) - set(req.item_ids))
+        if stray:
+            raise GatewayError(
+                f"blocked_item_ids names items that item_ids does not:"
+                f" {', '.join(stray)}"
+            )
+        if req.issue_ids:
+            issues = await self.memory_get(m.MemoryIdsRequest(ids=req.issue_ids))
+            known = {view.id for view in issues if RecordKind.ISSUE.value in view.tags}
+            missing = [i for i in req.issue_ids if i not in known]
+            if missing:
+                raise GatewayError(
+                    f"not issue records of this run's scopes: {', '.join(missing)}"
+                )
+        items = set(req.item_ids)
+        # The start-up evals, and the evals that this run created.
+        every_eval = set(self.s.train.per_eval) | {
+            eval_id
+            for kind, _split, eval_id in self.s.created.values()
+            if kind == "eval_item" and eval_id
+        }
+        evals = sorted(e for e in every_eval if items & self.s.train_items(e))
+        report = DefectRecord(
+            source=req.source,
+            kind=req.kind,
+            seen=req.seen,
+            checked=req.checked,
+            item_ids=tuple(req.item_ids),
+            blocked_item_ids=tuple(req.blocked_item_ids),
+            eval_ids=tuple(evals),
+            rc_ids=tuple(req.rc_ids),
+            issue_ids=tuple(req.issue_ids),
+            harness=req.harness_can_still or "",
+            role=self.s.role,
+            run_id=self.s.run_dir.name if self.s.run_dir is not None else "",
+            date=datetime.now().date().isoformat(),
+        ).bounded()
+        existing = await self._open_defect(report.key)
+        if existing is None:
+            record = report
+            row = await self.call(
+                "POST",
+                f"{self.s.project}/memories",
+                body={
+                    "overview": record.overview(),
+                    "scope": f"task::{self.s.task_id}",
+                    "content": record.render(),
+                    "tags": [RecordKind.EXTERNAL_DEFECT.value],
+                },
+            )
+        else:
+            memory_id, first = existing
+            record = first.merged(report)
+            row = await self.call(
+                "PATCH",
+                f"{self.s.project}/memories/{memory_id}",
+                body={"content": record.render()},
+            )
+        view = m.project(m.MemoryView, row)
+        self.s.record_memory("create" if existing is None else "update", view)
+        return m.ExternalDefectRecorded(
+            id=view.id,
+            overview=view.overview,
+            merged=existing is not None,
+            item_ids=list(record.item_ids),
+            blocked_item_ids=list(record.blocked_item_ids),
+            eval_ids=list(record.eval_ids),
+            not_kept=sorted(set(req.item_ids) - set(record.item_ids)),
+        )
 
     # ------------------------------------------------------------ artifacts
 
@@ -1086,6 +1479,9 @@ class Gateway:
         retrieval a model's tool call gets. It embeds the query, so it costs
         one embedding call."""
         rag_id = req.id.removeprefix(RAG_TOOL_PREFIX)
+        row = await self.call("GET", f"{self.s.project}/rag_configs/{rag_id}")
+        if (block := await self._rag_documents_block(rag_id, row)) is not None:
+            raise GatewayError(f"{req.id}: {block}")
         response = await self.call(
             "POST",
             f"{self.s.project}/rag_configs/{rag_id}/search",
@@ -1104,6 +1500,136 @@ class Gateway:
             )
             for r in rows
         ]
+
+    def _own_rag_configs(self) -> list[str]:
+        """The ids of the RAG configs this run created, from the registry
+        that every session of the run shares."""
+        self.s.load_created()
+        prefix = f"{rag_lever.RAG_CONFIG_KIND}:"
+        return [
+            key.removeprefix(prefix)
+            for key, (kind, _split, _e) in self.s.created.items()
+            if kind == rag_lever.RAG_CONFIG_KIND
+        ]
+
+    async def _rag_models(
+        self, path: str, role: str, in_use: dict[str, set[tuple[str, str]]]
+    ) -> list[m.RagModelOption]:
+        """The embedding or reranker models Kiln offers, each with the
+        model rule's answer for a new RAG config of this run."""
+        options: list[m.RagModelOption] = []
+        for entry in _rows(await self.call("GET", path)):
+            provider = str(entry.get("provider_id") or "")
+            for model in _rows(entry.get("models")):
+                refusal = rag_lever.model_refusal(
+                    self.s.policy, in_use, role, provider, str(model.get("id") or "")
+                )
+                options.append(
+                    m.project(
+                        m.RagModelOption,
+                        model,
+                        model_provider_name=provider,
+                        model_name=str(model.get("id") or ""),
+                        allowed=refusal is None,
+                        note=refusal,
+                    )
+                )
+        return options
+
+    async def list_rag_parts(self, req: m.NoArgs) -> m.RagParts:
+        """What a new RAG config can be made from: the project's extractor,
+        chunker, embedding, vector store and reranker configs, the embedding
+        and reranker models Kiln offers with the model rule's answer for
+        each, the library's tags, and the limits of `create_rag_config`."""
+        project = self.s.project
+        (
+            extractors,
+            chunkers,
+            embeddings,
+            stores,
+            rerankers,
+            rag_rows,
+        ) = await asyncio.gather(
+            *(
+                self.call("GET", f"{project}/{name}")
+                for name in (
+                    "extractor_configs",
+                    "chunker_configs",
+                    "embedding_configs",
+                    "vector_store_configs",
+                    "reranker_configs",
+                    "rag_configs",
+                )
+            )
+        )
+        own = self._own_rag_configs()
+        rag_rows = _rows(rag_rows)
+        in_use = rag_lever.in_use_pairs(rag_rows, own)
+        self.s.load_created()
+        root = self.s.project_path
+        tags = rag_lever.library_tags(root) if root is not None else {"": 0}
+
+        def options(rows: Any, part: str, kind: str | None) -> list[m.RagPartOption]:
+            out = []
+            for row in _rows(rows):
+                if row.get("is_archived") is True:
+                    continue
+                part_id = str(row.get("id") or "")
+                props = row.get("properties")
+                extracted = allowed = note = None
+                if part == "extractor" and root is not None:
+                    scope = rag_lever.read_scope(root, part_id, None)
+                    extracted = len(scope.documents) - len(scope.not_extracted)
+                if part == "extractor":
+                    pair = rag_lever._pair(row)
+                    note = pair and rag_lever.model_refusal(
+                        self.s.policy, in_use, "extractor", *pair
+                    )
+                    allowed = not note
+                out.append(
+                    m.project(
+                        m.RagPartOption,
+                        row,
+                        properties=props if isinstance(props, dict) else {},
+                        used_by=[
+                            str(r.get("id"))
+                            for r in rag_rows
+                            if str((r.get(f"{part}_config") or {}).get("id")) == part_id
+                        ],
+                        created_by_this_run=kind is not None
+                        and f"{kind}:{part_id}" in self.s.created,
+                        extracted_documents=extracted,
+                        allowed=allowed,
+                        note=note or None,
+                    )
+                )
+            return out
+
+        kinds = rag_lever.PART_KINDS
+        return m.RagParts(
+            documents=tags.get("", 0),
+            document_tags={t: n for t, n in sorted(tags.items()) if t},
+            extractors=options(extractors, "extractor", None),
+            chunkers=options(chunkers, "chunker", kinds["chunker"]),
+            embeddings=options(embeddings, "embedding", kinds["embedding"]),
+            vector_stores=options(stores, "vector_store", kinds["search"]),
+            rerankers=options(rerankers, "reranker", kinds["reranker"]),
+            embedding_models=await self._rag_models(
+                "/api/available_embedding_models", "embedding", in_use
+            ),
+            reranker_models=await self._rag_models(
+                "/api/available_reranker_models", "reranker", in_use
+            ),
+            created_this_run=len(own),
+            max_created_per_run=rag_lever.MAX_CREATED_PER_RUN,
+            index_max_bytes=rag_lever.INDEX_MAX_BYTES,
+            note=(
+                "create_rag_config takes an extractor config of this list and"
+                " never starts an extraction: it indexes only documents that"
+                " the extractor has extracted. A model with allowed=false is"
+                " refused."
+            ),
+        )
 
     # ------------------------------------------------------------ Kiln task tools
 
@@ -1176,6 +1702,170 @@ class Gateway:
             )
             if refusal is not None:
                 raise GatewayError(refusal)
+
+    async def _rag_documents_block(self, rag_id: str, row: Any) -> str | None:
+        """The document check's block for one RAG config as the API gives it
+        (`rag_lever.check_documents`), or None. Read once per process, in a
+        worker thread. A search, a drive or a run config that reaches the
+        config's documents is refused when one holds an eval item's input:
+        its results would carry the item."""
+        if rag_id not in self._rag_blocks:
+            row = row if isinstance(row, dict) else {}
+            extractor = row.get("extractor_config")
+            extractor_id = (
+                extractor.get("id") if isinstance(extractor, dict) else None
+            ) or row.get("extractor_config_id")
+            findings = await asyncio.to_thread(
+                rag_lever.check_documents,
+                self.s.project_path,
+                self.s.task_id,
+                str(extractor_id or ""),
+                row.get("tags"),
+            )
+            self._rag_blocks[rag_id] = findings.block
+        return self._rag_blocks[rag_id]
+
+    async def _rag_check(self, props: dict[str, Any]) -> None:
+        """The rules for the RAG tools a run config attaches: each is a RAG
+        config of this project, no document it searches holds an eval
+        item's input, and one that this run created has a complete index. A
+        search of a config with no index returns nothing, so the arm would
+        measure the parent. An archived config is allowed: Kiln still runs
+        its search tool, and a baseline can attach one."""
+        own = set(self._own_rag_configs()) if rag_lever.rag_tool_ids(props) else set()
+        for tool_id in rag_lever.rag_tool_ids(props):
+            rag_id = rag_lever.rag_config_id(tool_id)
+            try:
+                row = await self.call("GET", f"{self.s.project}/rag_configs/{rag_id}")
+            except KilnAPIError as exc:
+                if exc.status_code != 404:
+                    raise
+                row = None
+            if not isinstance(row, dict):
+                raise GatewayError(f"{tool_id} is not a RAG config of this project")
+            if (block := await self._rag_documents_block(rag_id, row)) is not None:
+                raise GatewayError(f"{tool_id}: {block}")
+            if rag_id in own and not (await self._rag_index_view(rag_id)).complete:
+                raise GatewayError(
+                    f"the index of {tool_id} is not complete; call"
+                    " index_rag_config with its id, then create the run config"
+                )
+
+    async def _template_check(self, template: str) -> tuple[bool, str | None]:
+        """Kiln's compile check of a Jinja template: (valid, the error)."""
+        row = await self.call(
+            "POST",
+            "/api/validate_input_transform_template",
+            body={"template": template},
+        )
+        row = row if isinstance(row, dict) else {}
+        return bool(row.get("valid")), _text(row.get("error"), 1000)
+
+    def _render_on_train(
+        self, template: str, sample_id: str | None = None
+    ) -> RenderReport:
+        """The template rendered on every train input on disk that one call
+        can drive (`input_transform.render_on_inputs`)."""
+        inputs = {
+            item_id: inp.structured if inp.structured is not None else inp.plaintext
+            for item_id, inp in self._inputs_on_disk().items()
+            if not inp.multi_turn
+        }
+        if sample_id is not None and sample_id not in inputs:
+            raise GatewayError(f"{sample_id} is not a train item this gateway can read")
+        return render_on_inputs(template, inputs, sample_id)
+
+    async def _multi_turn_for_transform(self) -> bool:
+        """Is the task multi-turn? Read for the input transform rules, which
+        fail closed: a task that cannot be read refuses, so a multi-turn
+        task never gets a new template on a read error."""
+        try:
+            task = await self.call("GET", self.s.base)
+        except KilnError as exc:
+            raise GatewayError(
+                f"the task could not be read to check its turn mode ({exc}); try again"
+            ) from exc
+        return isinstance(task, dict) and task.get("turn_mode") == MULTI_TURN_MODE
+
+    async def validate_input_transform(
+        self, req: m.InputTransformValidate
+    ) -> m.InputTransformValidation:
+        """Does Kiln compile the template, does the lever apply to this
+        task, and does the template render on every train input? No run
+        config is made, and no model is called."""
+        problem = transform_problem({"type": "jinja", "template": req.template})
+        if problem is not None:
+            raise GatewayError(problem)
+        try:
+            valid, error = await self._template_check(req.template)
+        except KilnError as exc:
+            raise GatewayError(
+                f"Kiln could not check the template: {exc}. The Kiln server"
+                " needs the route POST /api/validate_input_transform_template."
+            ) from exc
+        applies = not await self._multi_turn_for_transform()
+        notes = [] if applies else [f"{MULTI_TURN_REFUSAL}."]
+        report = RenderReport()
+        if valid and applies:
+            report = self._render_on_train(req.template, req.item_id)
+            if report.note:
+                notes.append(report.note)
+        return m.InputTransformValidation(
+            valid=valid,
+            error=None if valid else error,
+            applies=applies,
+            train_items_rendered=report.checked,
+            render_failure_count=len(report.failures),
+            render_failures=[
+                m.RenderFailure(item_id=item_id, error=error)
+                for item_id, error in report.failures[:RENDER_FAILURES_SHOWN]
+            ],
+            sample_item_id=report.sample[0] if report.sample else None,
+            sample=report.sample[1] if report.sample else None,
+            note=" ".join(notes) or None,
+        )
+
+    async def _input_transform_check(self, props: dict[str, Any]) -> None:
+        """The rules of the input transform lever on a new run config.
+
+        Null needs no check. A value must be a Jinja template in Kiln's
+        shape (`input_transform.transform_problem`). A transform that a run
+        config of the task already has is copied, and it passes: on every
+        lever but this one, the build copies the parent's transform. A NEW
+        transform is refused on a multi-turn task. Kiln's compile check
+        runs on its template first, so the refusal names the error. Then
+        the template is rendered on every train input: one that fails on
+        an input is refused, because that item's run would fail."""
+        transform = transform_of(props)
+        if transform is None:
+            return
+        problem = transform_problem(transform)
+        if problem is not None:
+            raise GatewayError(problem)
+        if any(
+            transform_of(row.get("run_config_properties")) == transform
+            for row in await self._run_configs()
+        ):
+            return
+        if await self._multi_turn_for_transform():
+            raise GatewayError(
+                f"{MULTI_TURN_REFUSAL}. Copy the parent's {TRANSFORM_KEY} as it is."
+            )
+        try:
+            valid, error = await self._template_check(transform["template"])
+        except KilnError:
+            valid, error = True, None  # Kiln compiles it again when it saves it
+        if not valid:
+            raise GatewayError(
+                f"{TRANSFORM_KEY}.template is not a valid Jinja2 template: {error}"
+            )
+        report = self._render_on_train(transform["template"])
+        if report.failures:
+            raise GatewayError(
+                f"{TRANSFORM_KEY}: {report.failure_line}. A field that an input"
+                " does not have is an error: guard it with `is defined` or"
+                " `| default(...)`."
+            )
 
     async def _tool_lock_check(self, props: dict[str, Any]) -> None:
         """Refuse a run config that drops, replaces or wraps a tool the
@@ -1417,6 +2107,8 @@ class Gateway:
         # After the carry: these checks read the properties that are sent.
         props = body["run_config_properties"]
         await self._rc_tools_check(props)
+        await self._input_transform_check(props)
+        await self._rag_check(props)
         notes = await self._output_mode_check(props, parent)
         row = await self.call("POST", f"{self.s.base}/run_configs", body=body)
         view = _rc_view(row if isinstance(row, dict) else {})
@@ -1443,7 +2135,7 @@ class Gateway:
             )
         try:
             body["run_config_properties"], carried = inherit(
-                props, body["run_config_properties"], RC_PROP_KEYS
+                props, body["run_config_properties"], MANAGED_RC_PROPS
             )
         except InheritError as exc:
             raise GatewayError(str(exc)) from exc
@@ -1488,6 +2180,7 @@ class Gateway:
             raise GatewayError(f"no run config {req.run_config_id}")
         props = rc.get("run_config_properties") or {}
         self._policy_check(props)
+        await self._rag_check(props)
         inp = inputs[req.item_id]
         driver = self._driver()
         if await driver.needed([props], [inp]):
@@ -1598,6 +2291,401 @@ class Gateway:
             body={"is_archived": req.archived},
         )
         return m.project(m.SkillView, row)
+
+    # ------------------------------------------------------------ RAG configs
+
+    async def _rag_index_view(
+        self, rag_id: str, stream: dict[str, Any] | None = None, note: str | None = None
+    ) -> m.RagIndexView:
+        """The index state Kiln computes for one RAG config, with the
+        errors of the index run that just ended (`stream`), when one did."""
+        response = await self.call(
+            "POST",
+            f"{self.s.project}/rag_configs/progress",
+            body={"rag_config_ids": [rag_id]},
+        )
+        progress = response.get(rag_id) if isinstance(response, dict) else None
+        progress = progress if isinstance(progress, dict) else {}
+        count = rag_lever.progress_count
+        return m.RagIndexView(
+            rag_config_id=rag_id,
+            complete=rag_lever.index_complete(progress),
+            documents=count(progress, "total_document_count"),
+            documents_done=count(progress, "total_document_completed_count"),
+            chunks=count(progress, "total_chunk_count"),
+            chunks_indexed=count(progress, "total_chunk_completed_count"),
+            errors=rag_lever.progress_errors(stream or {}),
+            note=note,
+        )
+
+    async def _index_rag_config(self, rag_id: str) -> m.RagIndexView:
+        """Run Kiln's index of one RAG config and wait for it, at most
+        `INDEX_WAIT_TIMEOUT_SECS`. Kiln skips every step a document already
+        went through, so a second run goes on from the first."""
+        note = None
+        stream: dict[str, Any] = {}
+        try:
+            # The route streams a line per step, and each line restarts the
+            # client's read timeout: the bound on the whole wait is here.
+            body = await asyncio.wait_for(
+                self.call(
+                    "GET",
+                    f"{self.s.project}/rag_configs/{rag_id}/run",
+                    timeout_secs=rag_lever.INDEX_WAIT_TIMEOUT_SECS,
+                    retries=False,
+                ),
+                rag_lever.INDEX_WAIT_TIMEOUT_SECS,
+            )
+            stream = rag_lever.stream_progress(body)
+        except (KilnTransportError, TimeoutError):
+            note = (
+                "the index did not end in"
+                f" {rag_lever.INDEX_WAIT_TIMEOUT_SECS:.0f} seconds. Call"
+                " index_rag_config with this id to go on."
+            )
+        except KilnAPIError as exc:
+            # The config exists: the caller still gets its id and state.
+            note = f"Kiln refused the index run: {exc.body!r}"[:500]
+        view = await self._rag_index_view(rag_id, stream, note)
+        if not view.complete and view.note is None:
+            view.note = (
+                "the index is not complete. Read `errors`, then call"
+                " index_rag_config with this id to run it again."
+            )
+        return view
+
+    def _own_rag_config(self, rag_id: str, what: str) -> str:
+        rag_id = rag_lever.rag_config_id(rag_id)
+        if rag_id not in self._own_rag_configs():
+            raise GatewayError(
+                f"RAG config {rag_id} was not created through this gateway in"
+                f" this run; {what} only a RAG config that create_rag_config made"
+            )
+        return rag_id
+
+    async def index_rag_config(self, req: m.ById) -> m.RagIndexView:
+        """Run the index of a RAG config this run created again, and give
+        its state. For a create whose index did not end or had errors."""
+        return await self._index_rag_config(
+            self._own_rag_config(req.id, "this operation indexes")
+        )
+
+    async def archive_rag_config(self, req: m.Archive) -> m.RagConfigView:
+        rag_id = self._own_rag_config(req.id, "this operation archives")
+        if req.archived:
+            tool_id = f"{RAG_TOOL_PREFIX}{rag_id}"
+            attached = [
+                str(r.get("id"))
+                for r in await self._run_configs()
+                if tool_id in rag_lever.rag_tool_ids(r.get("run_config_properties"))
+            ]
+            if attached:
+                raise GatewayError(
+                    f"{tool_id} is attached by run config(s)"
+                    f" {', '.join(attached[:5])}; a measured run config must"
+                    " keep its search tool"
+                )
+        row = await self.call(
+            "PATCH",
+            f"{self.s.project}/rag_configs/{rag_id}",
+            body={"is_archived": req.archived},
+        )
+        return await self.get_rag_config(
+            m.ById(id=str((row or {}).get("id") or rag_id))
+        )
+
+    async def _rag_part_row(
+        self, listing: str, part_id: str, what: str
+    ) -> dict[str, Any]:
+        """One config of the project by id, from its list route."""
+        for row in _rows(await self.call("GET", f"{self.s.project}/{listing}")):
+            if str(row.get("id")) == part_id:
+                return row
+        raise GatewayError(f"no {what} config {part_id} in this project")
+
+    async def _rag_model_offered(
+        self, path: str, provider: str, model: str, what: str
+    ) -> None:
+        offered = [
+            f"{entry.get('provider_id')}/{row.get('id')}"
+            for entry in _rows(await self.call("GET", path))
+            for row in _rows(entry.get("models"))
+        ]
+        if f"{provider}/{model}" not in offered:
+            raise GatewayError(
+                f"Kiln offers no {what} model {provider}/{model}. It offers:"
+                f" {', '.join(sorted(offered)[:40]) or 'none'}"
+            )
+
+    async def create_rag_config(self, req: m.RagConfigCreate) -> m.RagConfigCreated:
+        """A new RAG config of the project, made from parts and indexed. A
+        new run config attaches it as `kiln_tool::rag::<id>`.
+
+        The extractor is a config of the project: the tuner creates none
+        and starts no extraction. Each other part is a config of the
+        project or a new one.
+
+        Every check runs before the first write (`kiln_harness_tuner.rag_lever`):
+        the run's limit on RAG configs, the model rule for the extractor,
+        embedding and reranker models, that every document to index has an
+        extraction, the index budget, and the document check. The new
+        records go in the run's registry the moment each exists, so a
+        create that fails half-way still names what it left."""
+        project = self.s.project
+        root = self.s.project_path
+        if root is None:
+            raise GatewayError(
+                "this gateway has no project path, so it cannot read the"
+                " documents that the RAG config would index"
+            )
+        own = self._own_rag_configs()
+        if len(own) >= rag_lever.MAX_CREATED_PER_RUN:
+            raise GatewayError(
+                f"this run already created {len(own)} RAG configs, the most one"
+                " run creates. Attach one of them, or archive none and plan"
+                " the next variant in a later run"
+            )
+        extractor = await self._rag_part_row(
+            "extractor_configs", req.extractor_config_id, "extractor"
+        )
+        if extractor.get("is_archived") is True:
+            raise GatewayError(
+                f"extractor config {req.extractor_config_id} is archived"
+            )
+        embedding: dict[str, Any] | None = None
+        if req.embedding_config_id is not None:
+            embedding = await self._rag_part_row(
+                "embedding_configs", req.embedding_config_id, "embedding"
+            )
+            embedding_pair = rag_lever._pair(embedding)
+        else:
+            assert req.new_embedding is not None
+            embedding_pair = (
+                req.new_embedding.model_provider_name,
+                req.new_embedding.model_name,
+            )
+            await self._rag_model_offered(
+                "/api/available_embedding_models", *embedding_pair, "embedding"
+            )
+        chunker: dict[str, Any] | None = None
+        semantic = False
+        chunker_embedding_pair = None
+        if req.chunker_config_id is not None:
+            chunker = await self._rag_part_row(
+                "chunker_configs", req.chunker_config_id, "chunker"
+            )
+            semantic = chunker.get("chunker_type") == "semantic"
+            inner = (chunker.get("properties") or {}).get("embedding_config_id")
+            if semantic and inner:
+                chunker_embedding_pair = rag_lever._pair(
+                    await self._rag_part_row(
+                        "embedding_configs", str(inner), "embedding"
+                    )
+                )
+        else:
+            assert req.new_chunker is not None
+            semantic = req.new_chunker.chunker_type == "semantic"
+        if req.vector_store_config_id is not None:
+            await self._rag_part_row(
+                "vector_store_configs", req.vector_store_config_id, "vector store"
+            )
+        reranker_pair = None
+        if req.reranker_config_id is not None:
+            reranker_pair = rag_lever._pair(
+                await self._rag_part_row(
+                    "reranker_configs", req.reranker_config_id, "reranker"
+                )
+            )
+        elif req.new_reranker is not None:
+            reranker_pair = (
+                req.new_reranker.model_provider_name,
+                req.new_reranker.model_name,
+            )
+            await self._rag_model_offered(
+                "/api/available_reranker_models", *reranker_pair, "reranker"
+            )
+        # The model rule: the documents and every query go to these models.
+        rag_rows = _rows(await self.call("GET", f"{project}/rag_configs"))
+        in_use = rag_lever.in_use_pairs(rag_rows, own)
+        for role, pair in (
+            ("extractor", rag_lever._pair(extractor)),
+            ("embedding", embedding_pair),
+            ("embedding", chunker_embedding_pair),
+            ("reranker", reranker_pair),
+        ):
+            if pair is None:
+                continue
+            refusal = rag_lever.model_refusal(self.s.policy, in_use, role, *pair)
+            if refusal is not None:
+                raise GatewayError(refusal)
+        # The documents: extracted, inside the index budget, and with no
+        # eval item among them.
+        scope = rag_lever.read_scope(root, req.extractor_config_id, req.tags)
+        if not scope.documents:
+            raise GatewayError(
+                "no document of the library carries "
+                + (f"one of the tags {req.tags}" if req.tags else "any tag or text")
+                + ": the RAG config would index nothing"
+            )
+        missing = scope.not_extracted
+        if missing:
+            raise GatewayError(
+                f"{len(missing)} of the {len(scope.documents)} document(s) to"
+                f" index have no extraction for extractor config"
+                f" {req.extractor_config_id} (document"
+                f" {', '.join(missing[: rag_lever.FINDING_IDS])}). The tuner"
+                " starts no extraction. Take an extractor config that has"
+                " extracted them (list_rag_parts), index fewer documents"
+                " (`tags`), or ask the owner to run the extraction in Kiln"
+            )
+        plan = rag_lever.index_plan(
+            scope,
+            chunker_id=req.chunker_config_id,
+            embedding_id=req.embedding_config_id,
+            semantic=semantic,
+        )
+        if (refusal := plan.refusal()) is not None:
+            raise GatewayError(refusal)
+        # The check reads files: off the event loop, so the server stays live.
+        findings = await asyncio.to_thread(
+            lambda: rag_lever.scan_documents(
+                scope.documents, rag_lever.eval_item_texts(root, self.s.task_id)
+            )
+        )
+        if findings.block is not None:
+            raise GatewayError(findings.block)
+
+        # The writes.
+        run = self.s.run_dir.name if self.s.run_dir is not None else "a run"
+        why = (
+            f"Part of the RAG config {req.name}. Created by Kiln Harness Tuner ({run})."
+        )
+        made: dict[str, str] = {}
+
+        async def create(part: str, route: str, body: dict[str, Any]) -> str:
+            try:
+                row = await self.call("POST", f"{project}/{route}", body=body)
+            except KilnAPIError as exc:
+                left = f" It left: {made}." if made else ""
+                raise GatewayError(
+                    f"the new {part} config was refused: {exc.body!r}.{left}"[:1500]
+                ) from exc
+            part_id = str((row if isinstance(row, dict) else {}).get("id") or "")
+            if not part_id:
+                raise GatewayError(f"the new {part} config was not created")
+            self.s.record(
+                f"{rag_lever.PART_KINDS[part]}:{part_id}",
+                rag_lever.PART_KINDS[part],
+                "meta",
+            )
+            made[part] = part_id
+            return part_id
+
+        def named(part: str) -> dict[str, Any]:
+            return {"name": kiln_name(f"{req.name} {part}", 120), "description": why}
+
+        embedding_id = req.embedding_config_id
+        if req.new_embedding is not None:
+            body = named("embedding") | {
+                "model_provider_name": req.new_embedding.model_provider_name,
+                "model_name": req.new_embedding.model_name,
+                "properties": {"dimensions": req.new_embedding.dimensions}
+                if req.new_embedding.dimensions is not None
+                else {},
+            }
+            embedding_id = await create("embedding", "create_embedding_config", body)
+        chunker_id = req.chunker_config_id
+        if req.new_chunker is not None:
+            new = req.new_chunker
+            props: dict[str, Any] = {"chunker_type": new.chunker_type}
+            if new.chunker_type == "semantic":
+                props |= {
+                    "embedding_config_id": embedding_id,
+                    "buffer_size": new.buffer_size,
+                    "breakpoint_percentile_threshold": (
+                        new.breakpoint_percentile_threshold
+                    ),
+                }
+            else:
+                props |= {
+                    "chunk_size": new.chunk_size,
+                    "chunk_overlap": new.chunk_overlap,
+                }
+            body = named("chunker") | {
+                "chunker_type": new.chunker_type,
+                "properties": props,
+            }
+            chunker_id = await create("chunker", "create_chunker_config", body)
+        store_id = req.vector_store_config_id
+        if req.new_search is not None:
+            body = named("search") | {
+                "store_type": req.new_search.store_type,
+                "properties": {"similarity_top_k": req.new_search.similarity_top_k},
+            }
+            store_id = await create("search", "create_vector_store_config", body)
+        reranker_id = req.reranker_config_id
+        if req.new_reranker is not None:
+            body = named("reranker") | {
+                "top_n": req.new_reranker.top_n,
+                "model_provider_name": req.new_reranker.model_provider_name,
+                "model_name": req.new_reranker.model_name,
+                "properties": {"type": "cohere_compatible"},
+            }
+            reranker_id = await create("reranker", "create_reranker_config", body)
+        note = (
+            f"Search tool of task {self.s.task_id}. Created by Kiln Harness"
+            f" Tuner ({run})."
+        )
+        rag_body: dict[str, Any] = {
+            "name": req.name,
+            "description": f"{req.description.strip()}\n\n{note}"
+            if req.description and req.description.strip()
+            else note,
+            "tool_name": req.tool_name,
+            "tool_description": req.tool_description,
+            "extractor_config_id": req.extractor_config_id,
+            "chunker_config_id": chunker_id,
+            "embedding_config_id": embedding_id,
+            "vector_store_config_id": store_id,
+            "reranker_config_id": reranker_id,
+            "tags": req.tags,
+        }
+        if req.provenance is not None:
+            rag_body["provenance"] = req.provenance
+        try:
+            row = await self.call(
+                "POST", f"{project}/rag_configs/create_rag_config", body=rag_body
+            )
+        except KilnAPIError as exc:
+            left = f" Its new parts exist: {made}." if made else ""
+            raise GatewayError(
+                f"the RAG config was refused: {exc.body!r}.{left}"[:1500]
+            ) from exc
+        rag_id = str((row if isinstance(row, dict) else {}).get("id") or "")
+        if not rag_id:
+            raise GatewayError("the RAG config was not created (no id returned)")
+        self.s.record(
+            f"{rag_lever.RAG_CONFIG_KIND}:{rag_id}", rag_lever.RAG_CONFIG_KIND, "meta"
+        )
+        index = await self._index_rag_config(rag_id)
+        return m.RagConfigCreated(
+            tool_id=f"{RAG_TOOL_PREFIX}{rag_id}",
+            rag_config=await self.get_rag_config(m.ById(id=rag_id)),
+            created_parts=made,
+            index=index,
+            paid_documents=plan.paid_documents,
+            paid_bytes=plan.paid_bytes,
+            document_check=findings.line,
+            note=(
+                "Attach tool_id in tools_config.tools of a new run config."
+                " Test the search with rag_search first. A RAG config never"
+                " changes: another chunker, search type or reranker is a new"
+                " RAG config."
+                if index.complete
+                else "The index is not complete: create_run_config refuses"
+                " tool_id until index_rag_config says complete."
+            ),
+        )
 
     # ------------------------------------------------------------ eval build
 
@@ -1898,11 +2986,23 @@ OPS = _ops(
         "Train items' expected outputs (the eval input's reference) and tags,"
         " one page per call.",
     ),
+    (
+        "get_failure_cards",
+        m.FailureCardsRequest,
+        "One card per TRAIN item a run config fails on an eval: input, output,"
+        " expected output, a matching success, and a reader's note.",
+    ),
     ("memory_list", m.MemoryListRequest, "List memory records in the run's scopes."),
     ("memory_get", m.MemoryIdsRequest, "Memory records by id."),
     ("memory_summary", m.MemorySummaryRequest, "Counts per scope."),
     ("memory_create", m.MemoryCreate, "Write a memory record."),
     ("memory_update", m.MemoryUpdate, "Update a memory record."),
+    (
+        "record_external_defect",
+        m.ExternalDefectReport,
+        "Record a defect outside the harness (a broken tool, stale data, a"
+        " quota), with the train items that show it. The report names it.",
+    ),
     ("list_code_tools", m.NoArgs, "The project's code tools."),
     ("get_code_tool", m.ById, "One code tool, with its code."),
     ("list_skills", m.NoArgs, "The project's skills."),
@@ -1919,6 +3019,13 @@ OPS = _ops(
     ),
     ("list_documents", m.NoArgs, "The project's documents: names, kinds, tags."),
     (
+        "list_rag_parts",
+        m.NoArgs,
+        "What a new RAG config can be made from: the project's extractor,"
+        " chunker, embedding, search and reranker configs, the embedding and"
+        " reranker models with the model policy's answer, and the limits.",
+    ),
+    (
         "get_kiln_task_tool",
         m.ById,
         "The task a kiln_task:: tool calls, and its run config and prompt.",
@@ -1928,6 +3035,13 @@ OPS = _ops(
         m.RunConfigCreate,
         "A new run config (model policy, tool lock and output mode checked).",
     ),
+    (
+        "validate_input_transform",
+        m.InputTransformValidate,
+        "Check an input transform's Jinja template before create_run_config:"
+        " does Kiln compile it, does the lever apply to this task, and does it"
+        " render on every train input. Shows the rendered text of one item.",
+    ),
     ("rename_run_config", m.RunConfigRename, "Rename a run config."),
     ("create_prompt", m.PromptCreate, "A new saved prompt."),
     ("run_task", m.RunTaskRequest, "Drive a run config on one train item."),
@@ -1936,6 +3050,19 @@ OPS = _ops(
     ("test_code_tool", m.CodeToolTestRequest, "Dry-run code tool code."),
     ("trust_code_tools", m.NoArgs, "Trust the project's code tools to run."),
     ("archive_skill", m.Archive, "Archive a skill."),
+    (
+        "create_rag_config",
+        m.RagConfigCreate,
+        "A new RAG config from parts, indexed (model policy, index budget and"
+        " documents checked). Attach its kiln_tool::rag:: id on a new run"
+        " config.",
+    ),
+    (
+        "index_rag_config",
+        m.ById,
+        "Run the index of a RAG config this run created again; its state.",
+    ),
+    ("archive_rag_config", m.Archive, "Archive a RAG config this run created."),
     ("create_spec", m.SpecCreate, "A new spec."),
     ("create_eval", m.EvalCreate, "A new eval, splits assigned by the gateway."),
     (
@@ -1982,6 +3109,7 @@ _TOOL_READS = (
     "get_rag_config",
     "rag_search",
     "list_documents",
+    "list_rag_parts",
     "get_kiln_task_tool",
 )
 _ARTIFACTS = (
@@ -2003,9 +3131,11 @@ ROLE_OPS: dict[str, tuple[str, ...]] = {
         *_EVALS,
         "get_train_results",
         "get_train_expected",
+        "get_failure_cards",
         *_ARTIFACTS,
         *_MEM_READ,
         *_MEM_WRITE,
+        "record_external_defect",
     ),
     "create_experiment_rc": (
         *_TASK,
@@ -2015,16 +3145,21 @@ ROLE_OPS: dict[str, tuple[str, ...]] = {
         "get_task_run",
         "list_train_items",
         "get_train_expected",
+        "get_failure_cards",
         *_ARTIFACTS,
         *_MEM_READ,
         *_MEM_WRITE,
         "create_run_config",
+        "validate_input_transform",
         "rename_run_config",
         "create_prompt",
         "run_task",
         *_CODE_TOOLS,
         "archive_code_tool",
         "archive_skill",
+        "create_rag_config",
+        "index_rag_config",
+        "archive_rag_config",
     ),
     "probe": (
         *_TASK,
@@ -2036,6 +3171,7 @@ ROLE_OPS: dict[str, tuple[str, ...]] = {
         *_MEM_READ,
         "memory_create",
         "create_run_config",
+        "validate_input_transform",
         "run_task",
         *_CODE_TOOLS,
     ),
@@ -2044,10 +3180,12 @@ ROLE_OPS: dict[str, tuple[str, ...]] = {
         *_EVALS,
         "get_train_results",
         "get_train_expected",
+        "get_failure_cards",
         "get_task_run",
         *_ARTIFACTS,
         *_MEM_READ,
         *_MEM_WRITE,
+        "record_external_defect",
     ),
     "promote_best": (
         "get_task",
@@ -2109,11 +3247,21 @@ for _role, _role_ops in ROLE_OPS.items():
 # The operations that write trace files, and the roles that call them: the
 # dispatcher opens the trace folder to these roles only.
 TRACE_OPS = frozenset(
-    {"get_train_results", "get_task_run", "run_task", "get_train_expected"}
+    {
+        "get_train_results",
+        "get_task_run",
+        "run_task",
+        "get_train_expected",
+        "get_failure_cards",
+    }
 )
 TRACE_READER_ROLES = frozenset(
     role for role, ops in ROLE_OPS.items() if TRACE_OPS & set(ops)
 )
+# The trace readers that must not read an expected output. The dispatcher
+# denies them the folder of the expected-output files inside the trace
+# folder, for each agent CLI (`dispatch.run_fence.denied_trace_reads`).
+NO_EXPECTED_ROLES = frozenset({"baseline_review"})
 
 GATEWAY_SERVER = "kiln_harness_tuner_gateway"
 
