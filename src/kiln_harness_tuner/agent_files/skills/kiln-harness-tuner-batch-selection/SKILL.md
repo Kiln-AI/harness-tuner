@@ -19,8 +19,10 @@ measured on — see Eval economics), `train_detectability` and `train_noise`
 wave 1), and `gate_blocks` (this run's candidates the promotion
 gate blocked for copying eval text, each with its reasons — see Gate blocks
 below), `eval_building` (whether this run may build a new eval —
-experimental, off by default; see Hard rules) and `dropped_eval_items` (the
-items code dropped from earlier plans because eval building is off). You return a `BatchPlan` per
+experimental, off by default; see Hard rules), `dropped_eval_items` (the
+items code dropped from earlier plans because eval building is off) and
+`rejected_ideas` (each idea that failed on an issue, with its count, and
+the ideas that code dropped — see Step 1). You return a `BatchPlan` per
 the injected schema. You never execute
 experiments — the orchestrator dispatches builders/analyzers from your plan.
 
@@ -380,14 +382,42 @@ suffixes decide how a win may be reused: see Merge timing), project-scope
 `external_defects` lists the open defect records: see "Defects outside the
 harness" below before you choose target items.
 
-**Read the failing traces, not only the prompt.** Call
-`get_train_results` on the baseline for each eval you plan against. The
-answer gives each train row's scores and a `trace_path`; the trace itself
+**Start from the failure cards. Never plan from a score alone.** Call
+`get_failure_cards` on the baseline for each eval you plan against
+(`kiln-harness-tuner-gateway`, "Failure cards"). A card gives, for one
+failing train item: the input, the output, what was expected, a matching
+success (an item of the same kind that the baseline passes), and, when a
+reader left a note, the step that lost the item (`lost_at`) and the kind
+of the failure (`failure_kind`, `failure_pattern`). The page's `kinds`
+counts the failing items by kind, with `unread` for the items that no one
+has read. Use the cards this way:
+
+- Group the failing items by what the cards show: the same expected
+  output, the same kind of failure, the same step.
+- Compare a failing item with its matching success. What the two inputs
+  share is not the cause. Look for what is different.
+- A card with `failure_kind` other than `config` does not get a fix arm
+  ("Only config failures become fix arms" below).
+- A note with a `read_on_run_config_id` that is not the baseline is about
+  the same item on another run config. Check it against the baseline's
+  trace before you plan on it.
+- Put the items that an arm is built to fix in its `target_items`.
+- A card's matching success passes on the baseline and is of the same
+  kind as the failing item. When the change could break it, name it in the
+  arm's `at_risk_items`.
+
+**Then read the failing traces, not only the prompt.** A card is short.
+For the items you plan an arm on, and for each group of `unread` items
+that you plan on, read the trace. Each card has a `trace_path`, and
+`get_train_results` on the baseline gives each train row's scores and a
+`trace_path`; the trace itself
 is a file in the run's trace folder (`kiln-harness-tuner-gateway`, "Traces are
 files"). `Grep` the run config's folder for `TOOL_ERROR`, a tool name or a
 phrase from the expected output, with line numbers, then `Read` the
 failing trace from a few lines above the hit. Name the decision point you
-saw in the trace in your hypothesis. For a speed or cost arm, read the run
+saw in the trace in your hypothesis. For each failing item whose trace you
+read, return a note in `failure_notes` (Returning the plan): the next
+planner then gets it on the card and does not read the trace again. For a speed or cost arm, read the run
 config's `_stats.md` first (turns, tool calls and tokens per item; the
 largest tool results), then the traces it points to.
 
@@ -524,6 +554,44 @@ of text on one issue, the next arm changes surface class** (a tool lever,
 or a structural skill change such as a router with `references/` files),
 or the issue is deferred with the reason.
 
+**Three failures drop an idea.** `rejected_ideas` is the lasting record of
+the ideas that failed, over every run on this task. Each entry has the
+issue (`issue_memory_id`), the `idea`, its `failures`, its `wins`, the
+failed arms (`arms`) and `dropped`. Code makes the list from the
+experiment records. Nothing in it comes from val.
+
+- **An idea** is the lever of the arm (its `technique`) plus each technique
+  document of the knowledge skill that its hypothesis names
+  (`techniques/<id>.md`): `prompt`, or `prompt + few-shot-examples`. Two
+  arms on one issue are the same idea when both parts are equal. An arm
+  that names no technique document is the plain use of its lever.
+- **A failure** is an arm that ended `— REFUTED` or `— NOT LANDED`: a
+  train measurement that says the arm did not fix its issue. A `— DEAD
+  END` does not count (most are a fault of the build, such as a
+  generality leak, or a lever that did not apply), and neither does an
+  infra failure, an abandoned arm or a capped arm. An arm that measures an existing run config again
+  (`existing_rc_id`) counts once with the arm that built it.
+- **`dropped: true`**: the idea failed three times on that issue and never
+  won on it. Code writes a `dead_end` record for it, with the tag
+  `dropped_idea` and the overview `DROPPED IDEA: <idea> on issue <id> —
+  failed <n> times (…)`. You read it with the dead ends. A later win of
+  the idea on that issue lifts the drop: the record stays, and
+  `rejected_ideas` then shows `dropped: false` with `wins` above 0, and
+  code stamps the record `— LIFTED <MM-DD>`. `rejected_ideas` is the
+  current state.
+
+Do not plan a dropped idea on its issue again. Change the lever, apply a
+technique that the failed arms did not apply (and name its file in the
+hypothesis), or defer the issue with the reason. Do not name a technique
+document only to change the key: the builder opens the file that you
+name, and builds what it says. An idea with two failures has one attempt
+left: read why the two arms failed before you spend it. Code does not
+remove an arm on a dropped idea from your plan. It logs the arm
+(`dropped_idea_planned`) in the run's log. When you have a
+reason that the record does not know (for example, the baseline changed
+the surface that the failed arms edited), plan the arm and give that
+reason in its `hypothesis` and in `rejected_summary`.
+
 Enumerate deliberately more candidates than will run (≥2× the plausible
 batch), including at least one non-obvious or untried technique class, and
 **always one wildcard**: the candidate with the largest
@@ -626,6 +694,43 @@ eval it binds to has been deleted or its Spec left the active set, so there
 is nothing to experiment against. Leave it alone; the content line says
 which cause.
 
+## The spread of labels
+
+On a classifier task, your input's `label_spreads` has one row for each
+label field of the task output. Code decides that from the output schema:
+a label field is a top-level field with a closed set of values (an enum, a
+boolean) whose expected value is in the train items' references. A row is
+about the **present** baseline, on the train items only:
+
+- `classes`: for each class, how many items expect it (`expected`) and how
+  many got it (`predicted`);
+- `top_label`: the class given most often, with `top_predicted_share` and
+  `top_expected_share`;
+- `collapse_fraction`: the net share of the items of the other classes
+  that got `top_label`. 0: it takes no items of other classes. 1: every
+  item got it;
+- `collapsed`: a data flag. The fraction is at or above `collapse_limit`,
+  and `p_value` is below .05. It is a fact about the counts, not a verdict;
+- `predicted_outside`: outputs with no value of the closed set. A large
+  count is a format failure, not a collapse.
+
+A collapsed row is one failure pattern over many items, so one arm on its
+cause can move many items. Open the playbook
+`references/playbooks/classifier-collapses-to-one-class.md` of the
+knowledge skill, and read some failing items of the classes that lose
+before you choose a step. A class that is common in the data is not a
+collapse: the row then has a fraction near 0. A row that is not collapsed
+still shows which class gets too many items and which gets too few.
+
+`label_spreads` is empty on a task that is not a classifier, and
+`label_spread_note` then says why (no output schema, no closed-set field).
+The note also names a closed-set field that code left out (the train
+references hold no expected value for it, or code cannot tell which key
+holds it), and a field that code paired with a reference key by its values,
+not by its name: check that pairing before you plan on its row. For a field
+left out, count by hand when the traces suggest a collapse: the outputs from
+`get_train_results`, the expected values from `get_train_expected`.
+
 ## Smells
 
 A smell is an issue in the design of the agent: true of it whether an eval
@@ -648,9 +753,12 @@ passes or fails. Two sources name the smells of the **present** baseline:
   an agent that reads the design of each baseline before you plan. Each
   carries the tags `smell`, `smell_<smell id>` and `audited_rc_<rc id>`: the
   ones whose `audited_rc_` tag names `baseline.rc_id` are about the present
-  baseline. An earlier baseline's smell issues stay open until a lifecycle
-  write closes them, so read the tag. The content gives the evidence, where
-  it was seen and how sure the reviewer is.
+  baseline. After each promotion, code closes an earlier baseline's smell
+  issue when the new baseline no longer shows the smell: its overview then
+  starts with `FIXED:`, and a line `- no longer shown on baseline <rc>`
+  says who decided (a detector, or the reviewer's second reading). An earlier issue that is still open was
+  not shown to be gone, so read the tag. The content gives the evidence,
+  where it was seen and how sure the reviewer is.
 
 For each one:
 
@@ -898,7 +1006,43 @@ Per experiment item:
   measurement to learn that it fixed nothing; the first chunk says so for a
   few drives. A `— NOT LANDED` record means the
   BUILD missed, not that the lever is disproven: plan a different build for
-  the same targets (say what changes) — never resubmit the same rc.
+  the same targets (say what changes) — never resubmit the same rc. Each
+  `— NOT LANDED` arm still counts as one failure of its idea for the
+  three-failures rule (Step 1): after two, make the third build differ in
+  more than its words.
+- **`at_risk_items`, and the grade of your prediction.** A fix arm is one
+  failure pattern on one surface: the `hypothesis` names the one cause that
+  the arm fixes, and `technique` names the one lever that it changes. An
+  arm for two causes cannot be graded: when it fails, you do not know which
+  half failed. The items make the prediction checkable. `target_items` are
+  the train items that the change should fix. `at_risk_items` are the train
+  items that the parent PASSES and that the change could break: the items
+  nearest to the new rule (the same tool, the same type of request, a
+  similar input with the opposite answer). Name them from the passing
+  traces that you read, and leave the list empty when you see no risk.
+  Train ids only, never val or test. `at_risk_items` change no queue and no
+  stop rule. An at-risk item is judged only when its eval is in the arm's
+  `evaluation_target`.
+  After the train measurement, code grades both lists on the judged rows.
+  It writes the result on the experiment record: `predicted fixes: …`,
+  `predicted risks: …`, `breaks not predicted: …` (the passing items that
+  broke and that you did not name) and `fix check: ok — …` or `fix check:
+  FLAG — …`. The fix check flags an arm when a target item still fails, or
+  when the passing items that broke are clearly above the run's noise rate.
+  It is the test of the discriminating block's guards, on every judged
+  pass. A flag is caution, not a verdict: it stops no arm, and it does not
+  change `successful`. Your input's `graded_predictions` lists this run's
+  graded arms, oldest first, with the item ids. Read it before you plan:
+  - `breaks not predicted` shows a risk that you did not see. Read those
+    traces (`get_train_results` with `item_ids` on that rc) before the next
+    arm on the same idea, and name those items in its `at_risk_items`.
+  - `fix check: FLAG` with `clearly above noise` is the failure of
+    `playbooks/fix-breaks-passing-items.md` in the knowledge skill. With
+    `within noise`, a broken item is not evidence against the lever.
+  - Targets that often end `still_failing`, `wrong_side` (the parent does
+    not fail the item) or `not_measured` (not a train item of a targeted
+    eval) show that your reading of the failures is off. Read more traces
+    before you name items again.
 - **The discriminating block — on by default.** When you name
   no `target_items`, the first chunk of a fix arm's queue is its
   discriminating block: from the parent's stored train rows on the arm's
@@ -1233,6 +1377,17 @@ its cost. The run then goes straight to the report.
   stopped mattering. (A memory-write-failure disclosure — `memory` skill —
   is exempt: it rides outside this budget, once, summarized, and is never
   re-carried by later waves.)
+- **`failure_notes`** — optional. One note for each failing baseline item
+  whose trace you read this wave: `{eval_id, item_id, kind, lost_at,
+  pattern}`. A note is about the baseline's trace. `kind` is the failure class: `config`, `eval_data`, `judge`,
+  `environment` or `noise` (the analysis skill defines them). `lost_at` is
+  the step that lost the item, in one line: the message where the run went
+  wrong, and what came before it (before any tool call, with a call to a
+  named tool, after a named tool's result, at the final reply). `pattern`
+  is the id of the failure playbook that fits, or a few words. Train items
+  only. Code stores the notes, and the gateway shows them on the failure
+  cards of the next planner. Write a note only for a trace that you read:
+  a guess on a card reads as a fact to the next planner.
 - **`open_questions`** — human-gated unknowns you defaulted around:
   `{question, default_assumed, gates, reask_when}`. Check existing `OPEN:`
   constraint records first and never re-raise an answered one; when

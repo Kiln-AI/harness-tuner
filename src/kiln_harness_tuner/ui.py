@@ -298,6 +298,9 @@ SETUP_LINE_EVENTS = frozenset(
         "prior_screening",
         "spend_reconciled",
         "screen_candidate_dropped",
+        "idea_dropped",
+        "dropped_idea_planned",
+        "idea_lifted",
         # The detectability check and the noise check.
         "detectability",
         "detectability_row",
@@ -325,6 +328,9 @@ SETUP_LINE_EVENTS = frozenset(
         "defect_guard",
         # Each design review of a baseline.
         "baseline_review",
+        # The check of the spread of labels: a line only for a collapsed
+        # row, one time for each run config.
+        "label_spread",
     }
 )
 

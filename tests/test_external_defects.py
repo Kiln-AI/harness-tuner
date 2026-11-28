@@ -982,3 +982,54 @@ async def test_the_fallback_report_has_the_section_with_no_agent(tmp_path):
     assert "code-rendered fallback" in text
     assert "### `lookup_order`: broken tool" in text
     assert ctx.dispatch.calls == []
+
+
+# ---- the failure cards of #60 ----
+
+
+class TestTheFailureCards:
+    """A card of an item that an open defect record names says so."""
+
+    def _cards(self, tmp_path, records: list[tuple[str, str, DefectRecord]]):
+        from test_failure_cards import ROWS
+        from test_failure_cards import _cards as cards
+        from test_failure_cards import _gateway as card_gateway
+
+        gateway, kiln = card_gateway(tmp_path, ROWS)
+        store = Store()
+        for memory_id, overview, record in records:
+            store.add(memory_id, overview, ["external_defect"], record.render())
+        kiln.routes.update(store.routes())
+        return cards(gateway)["cards"]
+
+    def test_a_card_names_the_records_and_whether_one_blocks_the_item(self, tmp_path):
+        blocks_f1 = a_record(item_ids=("f1", "f2"), blocked_item_ids=("f1",))
+        shows_f2 = a_record(source="rates", item_ids=("f2",), blocked_item_ids=())
+        resolved = a_record(source="old", item_ids=("f2",), blocked_item_ids=("f2",))
+        cards = self._cards(
+            tmp_path,
+            [
+                ("d1", blocks_f1.overview(), blocks_f1),
+                ("d2", shows_f2.overview(), shows_f2),
+                ("d3", "RESOLVED: " + resolved.overview(), resolved),
+            ],
+        )
+        by_item = {c["item_id"]: c for c in cards}
+        assert (by_item["f1"]["defect_ids"], by_item["f1"]["blocked_by_defect"]) == (
+            ["d1"],
+            True,
+        )
+        assert (by_item["f2"]["defect_ids"], by_item["f2"]["blocked_by_defect"]) == (
+            ["d1", "d2"],
+            False,
+        )
+
+    def test_a_card_has_no_defect_fields_when_the_read_fails(self, tmp_path):
+        # The card tests' fake Kiln has no memory route: the read fails.
+        from test_failure_cards import ROWS
+        from test_failure_cards import _cards as cards
+        from test_failure_cards import _gateway as card_gateway
+
+        gateway, _ = card_gateway(tmp_path, ROWS)
+        for card in cards(gateway)["cards"]:
+            assert (card["defect_ids"], card["blocked_by_defect"]) == ([], False)
