@@ -170,7 +170,8 @@ one row for each label field, with a `collapsed` flag
 ([architecture.md](architecture.md) section 7.4). It is empty on a task that
 is not a classifier, and `label_spread_note` says why.
 `detections` are the facts that the smell detectors in code found in the
-present baseline's harness (the `baseline_review` section below): each names a
+present baseline's harness, or in the counts of its stored train runs (the
+`baseline_review` section below): each names a
 smell document and states a number and the reference it was compared with,
 never a verdict. Each also carries the baseline reviewer's reading of it
 (`reviewer_holds` and `reviewer_note`), matched by smell and detector on the
