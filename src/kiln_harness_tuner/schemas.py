@@ -113,7 +113,7 @@ def spend_lane_labels(agent_cli: str = "claude") -> dict[str, str]:
 # Kiln-side = provider tokens Kiln burns running drives/eval jobs this run
 # triggered. Everything else is one `claude -p` agent session.
 KILN_SPEND_SOURCES = frozenset(
-    {"eval_jobs", "val_pass", "noise_check", "model_preflight"}
+    {"eval_jobs", "val_pass", "noise_check", "repeat", "model_preflight"}
 )
 CLAUDE_CODE_SPEND_SOURCES = frozenset(
     {
@@ -684,6 +684,97 @@ class RemeasureItem(BaseModel):
     reason: str
 
 
+# The most `repeat` items one plan may carry (`BatchPlan` refuses more).
+MAX_REPEATS_PER_PLAN = 4
+
+
+class RepeatItem(BaseModel):
+    """Measure an EXISTING run config again on TRAIN items it already has
+    stored rows for (`kiln_harness_tuner.repeats`). Pure code, no agent
+    dispatch. Kiln stores one result for each (eval config, run config,
+    item) and uses it again, so code measures a CLONE of the run config: the
+    same properties, a new id, no stored row. Each sampled item is driven
+    and judged again, and compared with the stored row of the same item.
+
+    The opposite of `RemeasureItem`: that one fills the items with no
+    stored row, this one repeats the items that have one. The result is
+    evidence about noise. It is never an arm: no experiment record, no
+    comparison reads the clone's rows, and the clone is never a parent, a
+    candidate or the baseline.
+
+    `max_items`: the sample size for each eval, the first N items by a hash
+    of the item id (the same items for every run config with the same
+    stored items, and the items of `--noise-check N`). None = every item
+    with a stored row. `split` is pinned to train."""
+
+    id: str  # wave-unique, e.g. "w3-2"
+    type: Literal["repeat"]
+    rc_id: str  # the baseline, or a run config this task has train rows for
+    eval_ids: Annotated[list[str], Field(min_length=1)]
+    max_items: int | None = Field(default=None, ge=1)
+    split: Literal["train"] = "train"
+    reason: str
+
+    @model_validator(mode="after")
+    def _dedup_eval_ids(self) -> RepeatItem:
+        self.eval_ids = list(dict.fromkeys(self.eval_ids))
+        return self
+
+
+class RepeatRow(BaseModel):
+    """One (eval, score) of a `repeat` item (`kiln_harness_tuner.repeats`):
+    a run config measured again on a sample of TRAIN items (a clone run
+    config, so Kiln's item cache does not answer), compared item by item
+    with its own stored rows. Evidence about noise, never an arm: no
+    comparison reads the clone's rows. Train-only: the planner and the
+    analyzer receive these rows."""
+
+    item_id: str  # the plan item, e.g. "w3-2"
+    wave: int
+    rc_id: str  # the run config that was measured again
+    clone_rc_id: str  # where Kiln stores the rows of this repeat
+    is_baseline: bool = False  # `rc_id` was the baseline when the repeat ran
+    repeat_index: int = 1  # 1 = the first repeat of this (rc, eval) this run
+    eval_id: str
+    eval_name: str = ""
+    score_key: str
+    score_type: str
+    direction: str
+    items: int  # items with a value in the stored row and in the repeat
+    # Equal on two rows = the same items were compared, so the two rows'
+    #   scores can be read side by side (an arm and the baseline).
+    items_key: str = ""
+    changed: int = 0  # items whose outcome (binary) or value (rating) changed
+    change_rate: float | None = None
+    improved: int = 0  # of `changed`: better in the repeat (good direction)
+    worsened: int = 0  # of `changed`: worse in the repeat
+    mean_abs_change: float | None = None  # rating scales, raw units
+    # On the compared items: binary, the pass rate of the stored rows and of
+    #   the repeat; rating, the mean of the raw values. Never sign-normalized.
+    stored_score: float | None = None
+    repeat_score: float | None = None
+
+
+class RepeatResult(BaseModel):
+    """One `repeat` item, whole. Train-only."""
+
+    item_id: str
+    wave: int
+    rc_id: str
+    is_baseline: bool = False
+    max_items: int | None = None
+    clone_rc_id: str | None = None
+    estimate_usd: float = 0.0
+    spend_usd: float = 0.0
+    rows: list[RepeatRow] = []
+    notes: list[str] = []  # an eval of the item that gave no row, and why
+    # The repeat did not run, and why. `over_budget` tells the two cases
+    #   apart: True = the estimate did not fit, nothing was wrong with the
+    #   item; False = code refused the item.
+    skipped: str | None = None
+    over_budget: bool = False
+
+
 class ProbeItem(BaseModel):
     """A viability probe: one yes-or-no question about a
     MECHANISM, answered by a short `claude -p` session that builds an
@@ -825,6 +916,7 @@ BatchItem = Annotated[
     | EvalOnlyItem
     | MeasureIssueBaselineItem
     | RemeasureItem
+    | RepeatItem
     | ProbeItem,
     Field(discriminator="type"),
 ]
@@ -1252,6 +1344,31 @@ class BatchPlan(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _repeats_are_few_and_distinct(self) -> BatchPlan:
+        """A repeat pays for drives and judgments that build nothing, so one
+        plan carries at most `MAX_REPEATS_PER_PLAN` of them, and never two
+        on the same (run config, eval): a second repeat of the same pair
+        goes in a later wave, after the first one is read."""
+        repeats = [i for i in self.items if isinstance(i, RepeatItem)]
+        if len(repeats) > MAX_REPEATS_PER_PLAN:
+            raise ValueError(
+                f"a plan carries at most {MAX_REPEATS_PER_PLAN} repeat items,"
+                f" this one has {len(repeats)}: a repeat builds nothing, so"
+                " keep the ones a decision of the next wave depends on"
+            )
+        seen: set[tuple[str, str]] = set()
+        for item in repeats:
+            for eval_id in item.eval_ids:
+                if (item.rc_id, eval_id) in seen:
+                    raise ValueError(
+                        f"two repeat items name run config {item.rc_id} on eval"
+                        f" {eval_id}: plan one repeat of a (run config, eval)"
+                        " in a wave, and a second one in a later wave"
+                    )
+                seen.add((item.rc_id, eval_id))
+        return self
+
+    @model_validator(mode="after")
     def _head_to_head_groups_two_sided(self) -> BatchPlan:
         """Merge exclusivity must be expressible AND well-formed: a
         head_to_head_group declares mutually exclusive arms compared in
@@ -1393,6 +1510,47 @@ class IssueWithoutEval(BaseModel):
 
     issue_memory_id: str
     overview: str  # the record's one-line overview, prefix included
+
+
+class ExternalDefect(BaseModel):
+    """A defect outside the harness, from an open `external_defect` memory
+    record (`memory_schema.DefectRecord`): a broken tool, stale data, a
+    quota. No experiment can fix it. The planner gets every open one in its
+    input, and the report names each one for the owner. Train only: the
+    gateway accepts train item ids alone, and the two roles that can record
+    one read train records alone."""
+
+    memory_id: str
+    overview: str  # the record's one line
+    source: str = ""  # the tool or the data source
+    kind: str = ""  # broken_tool | stale_data | quota | other
+    seen: str = ""  # what the traces show
+    checked: str = ""  # how it was told from a harness problem
+    item_ids: list[str] = []  # the train items that show it
+    # The items among them that no harness change can make pass. The
+    #   planner guard removes them from a fix arm's `target_items`.
+    blocked_item_ids: list[str] = []
+    eval_ids: list[str] = []  # the evals that hold those train items
+    rc_ids: list[str] = []
+    issue_ids: list[str] = []  # the issues whose failing items it explains
+    harness: str = ""  # what a harness change can still do
+    recorded_by: str = ""  # the role
+    run_id: str = ""
+    date: str = ""
+    later_reports: list[str] = []  # one line for each later report of it
+
+
+class DefectGuardAction(BaseModel):
+    """What the planner guard did to one planned fix arm because of the open
+    defect records (`defect_guard` events, `items.apply_defect_guard`)."""
+
+    item_id: str
+    wave: int
+    action: Literal["targets_removed", "dropped"]
+    issue_memory_id: str = ""
+    item_ids: list[str] = []  # the blocked train items that the arm named
+    defect_ids: list[str] = []  # the memory ids of the defect records
+    line: str = ""
 
 
 Objective = Literal["quality", "speed", "cost"]
@@ -1745,6 +1903,7 @@ class ItemOutcome(BaseModel):
     #   timing — set when a timing rule of the engine stopped it
     speed_verdict: str | None = None  # the engine's stop line
     probe: ProbeResult | None = None  # a probe item's answer
+    repeat: RepeatResult | None = None  # a repeat item's result
     # The arm's item-level predictions, graded on its train rows, and the
     #   fix check (`kiln_harness_tuner.predictions`). None when nothing was
     #   judged.
@@ -2278,6 +2437,11 @@ class BatchPlanInput(BaseModel):
     #   the flag). Neither carries a val number.
     train_detectability: list[TrainDetectability] = []
     train_noise: list[NoiseRow] = []
+    # Every `repeat` item of this run, oldest first: a run config measured
+    #   again on train items, against its own stored rows (`RepeatRow`).
+    #   Evidence about noise. Train-only. It changes neither `train_noise`
+    #   nor the flip rate of the stop rules.
+    train_repeats: list[RepeatRow] = []
     # `--experimental-eval-building`. False (the default): plan no
     #   `eval_only` item and no fix with `needs_eval: true` — code drops
     #   them before the wave runs. True: both are allowed.
@@ -2292,6 +2456,15 @@ class BatchPlanInput(BaseModel):
     #   reviewer's reading of it when a review of this baseline read it.
     #   Empty when none was found.
     detections: list[PlannerDetection] = []
+    # Every open defect record of this task, from this run and from earlier
+    #   runs: a defect outside the harness, which no experiment can fix.
+    #   Code removes the `blocked_item_ids` from a fix arm's `target_items`,
+    #   and drops a fix arm that is left with no target, or that names no
+    #   target on an issue that a record names. Empty when there is none.
+    external_defects: list[ExternalDefect] = []
+    # What that guard did to earlier plans of this run, one line each,
+    #   oldest first. A dropped item never ran.
+    defect_guard_lines: list[str] = []
     # A classifier task only (`kiln_harness_tuner.label_spread`): for each
     #   label field, the spread of the labels that the PRESENT baseline
     #   gave on train beside the spread of the expected labels. Train only,
@@ -2366,6 +2539,11 @@ class AnalysisInput(BaseModel):
     #   names and does not attach. A failure on the cases that use such a
     #   name can be the build's breakage, not the lever.
     reference_findings: list[str] = []
+    # This run's `repeat` rows on the arm's run config, on its parent and
+    #   on the baseline, for the evals of the bundle: how many items changed
+    #   when the SAME run config was measured again. Evidence about noise
+    #   beside the table, never a row of it. Empty when none ran.
+    train_repeats: list[RepeatRow] = []
     # The item's `target_items` and `at_risk_items` graded on the arm's
     #   train rows, and the fix check (`kiln_harness_tuner.predictions`).
     #   Caution, never a verdict. None when nothing was judged.
@@ -2615,6 +2793,9 @@ class RunStatus(BaseModel):
     # code-computed Detectability appendix.
     detectability: DetectabilityReport | None = None
     noise_check: NoiseCheckResult | None = None
+    # Every `repeat` item of the run, in order (`repeat` events): the
+    # report's "Repeat measurements" table.
+    repeats: list[RepeatResult] = []
     # The model preflight — every model checked, and the ones
     # flagged and left out of screening, with the reason.
     model_preflight: ModelPreflightResult | None = None
@@ -2641,6 +2822,16 @@ class RunStatus(BaseModel):
     # The RAG configs this run created (`rag_configs` event, at the end of
     #   the run) — the report's RAG configs section.
     rag_configs: list[RagConfigRecord] = []
+    # The report's "Fix elsewhere" section. `external_defects`: the open
+    #   defect records, read from memory when the report is written (None =
+    #   not read, or the read failed). `recorded_defects`: the defect records
+    #   that agents wrote or added to in this run, id -> overview
+    #   (`memory_written` events): the section's rows when the read failed.
+    #   `defect_guard_actions`: what the planner guard did (`defect_guard`
+    #   events).
+    external_defects: list[ExternalDefect] | None = None
+    recorded_defects: dict[str, str] = {}
+    defect_guard_actions: list[DefectGuardAction] = []
     # The label spread of each run config that the check read
     #   (`label_spread` events), by its rc id: the last read of each. Train
     #   only. The report's label-spread section.

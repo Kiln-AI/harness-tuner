@@ -316,15 +316,6 @@ Order: the plan of a run for an agent that queries data and reports on it.
 
 Failure: the agent ignores a rule where it is, and follows it when it comes back in a tool result.
 
-### Playbook: a defect outside the harness
-
-- Kind: playbook
-- Where: knowledge
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-Failure: a broken tool, stale data or a quota. No harness change fixes it.
-
 ### Playbook: eval feedback with a score and no reason
 
 - Kind: playbook
@@ -448,15 +439,6 @@ leak risk before anything teaches it.
 The v2 eval-input routes, multi-turn synthetic items and world resets are not reachable. Decide
 what the tuner must read.
 
-### A "fix elsewhere" result in the report
-
-- Kind: code
-- Where: tuner
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-The report names a defect outside the harness, which no experiment can fix.
-
 ### Rename the code field `technique` to `lever`
 
 - Kind: code
@@ -485,16 +467,6 @@ a skill, a tool's response. The agent then follows one at random. The remedy can
 
 A new project. After recon and the design review, ask the owner what only the owner can decide, such
 as which of two conflicting requirements wins. Each question offers options, plus "other" as text.
-
-### A repeat measurement the planner can ask for
-
-- Kind: code
-- Where: tuner, knowledge
-- Depends on: None
-- Source: [repeat-measurement](projects/repeat-measurement/project_overview.md)
-
-A planner item, or a flag on `remeasure`, that drives and judges an existing run config again on
-train items. Today only `--noise-check` repeats a measurement, one time, before wave 1.
 
 ### Feature engineering on the data that reaches the model
 
@@ -579,3 +551,23 @@ in it, and code proves them only by Kiln's own record of the mode on the saved r
 The limit on holed val gates counts by rc id, and a merge has a new id. A win with its own val hole
 can come back in merge after merge, each one a full val pass. Fix: count a merge's holed gate
 against each of its wins too, and stamp a win at the limit. The risk is a count on a good win.
+
+### Blocked items out of an arm's first block
+
+- Kind: code
+- Where: tuner
+- Depends on: None
+- Source: [architecture](../docs/architecture.md), section 8, "Defect records"
+
+A train item that a defect record blocks stays among the failing items of the discriminating
+block. An arm can then stop NOT LANDED because of the defect. Take such items after the others.
+
+### A check that a recorded defect is gone
+
+- Kind: code
+- Where: tuner
+- Depends on: None
+- Source: [architecture](../docs/architecture.md), section 8, "Defect records"
+
+Only the owner resolves a defect record. A cheap drive of one blocked item at the start of a
+run can show that the tool works again, and tell the owner that the record is out of date.

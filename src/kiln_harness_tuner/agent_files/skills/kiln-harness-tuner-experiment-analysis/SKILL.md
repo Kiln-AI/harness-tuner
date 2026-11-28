@@ -101,6 +101,23 @@ that name. When they fail on the missing skill or tool, say so in
 `next:` line can ask for the same lever built again with the names and the
 attachments in agreement.
 
+**Repeats.** `train_repeats` in your input is set when the planner had
+this run measure the arm's run config, its parent or the baseline again on
+the same evals (a `repeat` item). Each row is one run config measured a
+second time on items it already had stored rows for: `changed` of `items`
+changed, `worsened` and `improved` of those, and each measurement's score
+(`stored_score`, `repeat_score`: the pass rate, or the mean for a rating).
+It is evidence about noise, beside the
+table, never a row of it: `delta`, `p_value` and the CI still compare the
+first measurement of each side. Use it to grade caution. When the parent
+or the baseline changed on about as many items as the arm's net wins, the
+gain is within the noise: say so in `findings` with both numbers. When the
+arm's own repeat lost the gain (`repeat_score` back near the parent's), say
+that too. Two rows compare the same items only when their `items_key` is
+equal. Never write a repeat's numbers as the arm's result, and never pass
+or fail `successful` on a repeat alone. The fix check below uses the run's
+noise rate from `--noise-check`, or the default: a repeat never sets it.
+
 **The graded prediction and the fix check.** `prediction` in your input is
 set when code graded the arm on its train rows
 (`kiln_harness_tuner.predictions`). It is train data, like the bundle. It
@@ -450,6 +467,20 @@ promotion pass together with the planner's `promotion_candidate` intent.
   instructions, or contradicts the expected outputs of the same kind of
   input. A finding that lumps the classes together sends a planner
   to fix the config for an eval's fault.
+  **An environment failure that recurs is a defect outside the harness.**
+  When a tool fails in the same way on more than one item, or on the
+  baseline and on the candidate, no change to the run config can fix it.
+  Follow the playbook
+  `references/playbooks/a-defect-outside-the-harness.md` of the
+  `kiln-harness-tuner-knowledge` skill: it says how to tell such a defect
+  from a harness problem. Then record it with `record_external_defect`
+  (`kiln-harness-tuner-gateway`), with the train items whose traces show
+  it. Name the record's id in `findings` and on the `next:` line. Before
+  you judge, list the open records (`memory_list`, task scope,
+  `tags=["external_defect"]`; skip an overview that starts with
+  `RESOLVED:`), then read their content with `memory_get`: the listing has
+  no `blocked items` line. An item that an open record blocks, and that
+  still fails, is not evidence against the arm: say so as a caution.
   **A judge may read the config.** A judge that scores the full trace sees
   the tool results, and a skill the model loaded is one of them. When the
   arm changed only skill or tool-description wording and a judge-scored row
@@ -491,7 +522,8 @@ promotion pass together with the planner's `promotion_candidate` intent.
 - Lifecycle writes are code's (your record is PATCHed from your return).
   Yours are **discovery writes only**: a new `issue` observed in traces
   (dedup at ingestion — list existing `issue` memories first), `lesson` /
-  `dead_end` at the moment of learning. All train-derived. Load the
+  `dead_end` at the moment of learning, and `record_external_defect` for a
+  defect outside the harness. All train-derived. Load the
   **`memory`** skill for conventions.
 - **If a discovery memory write fails, disclose it**: record the failure
   and the intended content in `findings` — the run record must carry the

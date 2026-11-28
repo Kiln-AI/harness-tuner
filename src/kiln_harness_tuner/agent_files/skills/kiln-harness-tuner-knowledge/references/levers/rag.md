@@ -1,7 +1,7 @@
 ---
 title: RAG configs
 description: A RAG config made from parts - chunker, embedding, search type, reranker - over the project's extracted documents, indexed, and attached as a search tool on a new run config.
-reviewed: 2026-11-25
+reviewed: 2026-11-29
 gateway_ops:
   - list_documents
   - list_rag_configs
@@ -80,10 +80,8 @@ Rules of the object:
 
 ## Limits
 
-- **No extraction.** The tuner creates no extractor config and starts no
-  extraction. A create is refused when a document to index has no
-  extraction for the chosen extractor config. To add documents, or to
-  extract them, is the owner's work in Kiln.
+- **No extraction.** The tuner starts no extraction. A create is refused
+  when a document to index has no extraction for the extractor config.
 - **The model policy binds the extractor, embedding and reranker models.**
   The documents and every search query go to them. A model that the policy
   does not allow is refused, unless a RAG config that existed before the
@@ -91,18 +89,24 @@ Rules of the object:
 - **The index budget.** One create sends at most `index_max_bytes` of
   extracted text to the embedding model. One run creates at most
   `max_created_per_run` RAG configs. `list_rag_parts` gives both numbers.
-  Kiln reports no cost for an embedding or a reranker call, so the index
-  and each search are not in `--budget-usd` or in any cost that the loop
-  measures. A run's latency leaves out the time of a search. So under the
-  speed or the cost objective, an arm that adds or replaces a RAG tool
-  ends before its measurement ("cost and latency not measured"). An arm
-  that keeps its parent's RAG tools is measured.
+  Kiln counts no embedding or reranker call and no search time, so the
+  index and the searches are in no measured cost or latency. Under the
+  speed or cost objective, an arm that adds or replaces a RAG tool ends
+  before its measurement ("cost and latency not measured").
 - **The document check.** A document that holds the whole input of an eval
   item makes the create fail. The gateway also refuses to attach, drive or
   search a config of the project whose documents hold one, and code ends
   an arm that attaches one. The check names documents, never items.
 - **The lever check.** An arm that attaches a new RAG tool and whose train
-  traces never call it ends as "lever not applied".
+  traces never call it ends as "lever not applied". A call that returns an
+  error still counts as a call.
+- **A broken search.** A RAG config that existed before the run, whose
+  search fails in the same way on several items (a server error or a
+  quota), or whose documents are old, is a defect outside the harness: the
+  playbook
+  [a defect outside the harness](../playbooks/a-defect-outside-the-harness.md)
+  applies. A RAG config of this run that fails is a fault of its build:
+  make another config, or drop the tool.
 - A screen candidate and a probe cannot attach a RAG tool.
 - At the end of the run, code archives each RAG config of the run that no
   run config attaches. Nothing is deleted.

@@ -268,7 +268,25 @@ Per wave, in order:
    is logged (`dropped_idea_planned`) and still runs: the key of an idea is
    coarse, so the planner keeps the last word. **The planner's failure
    notes** (`BatchPlan.failure_notes`) are stored for the failure cards
-   (section 12) before the wave runs.
+   (section 12) before the wave runs. **The defect guard**
+   (`items.apply_defect_guard`): the plan's input carries each open defect record
+   (`BatchPlanInput.external_defects`, section 8): a defect outside the
+   harness, which no experiment can fix. After the planner returns, code
+   reads the records again, because the planner can have recorded one in
+   that session. For each fix arm, code removes from `target_items` the
+   train items that a record blocks. It drops an arm whose targets were all
+   blocked, and an arm with no target on an issue that a record with
+   blocked items names. Each action is one `defect_guard` event and one
+   line, and each later planner input lists the lines
+   (`defect_guard_lines`). A plan with no item left is planned once more,
+   as for the eval-building guard. The guard changes what an arm targets,
+   never what is measured: a blocked item stays in every measurement. A
+   merge, a probe, a measurement item and a screening candidate are left as
+   they are. A failed read of the records is logged
+   (`external_defects_unavailable`) and uses the records of the last read
+   that worked. A record of an earlier run can name an item that a later
+   split change made held out: the planner's copy leaves such ids out, and
+   leaves out a record with no train item left (`analyzer.heldout_ids`).
 6. **Optionally, screening rounds** (`_screening_phase`). When the plan
    carries `screen` instead of items, code measures every variant it names
    on the screening subset and calls the planner again with the table
@@ -341,6 +359,7 @@ where one-crack and eval-freeze are visible.
 | `eval_only` | experimental, off by default (section 3.2): one `eval_build` dispatch. Reproduced → link the eval to the issue. Not reproduced → mark the issue `WONT_FIX:` with the reason. Both are useful outcomes. |
 | `measure_issue_baseline` | pure code. Run the issue's existing eval against the baseline on train, apply the headroom rule, PATCH the issue. No builder, no analyst, no new run config. |
 | `remeasure` | pure code. Re-drive only the items an existing run config never stored a row for. |
+| `repeat` | pure code. Measure an existing run config again, on a clone, on train items it has stored rows for. Evidence about noise, never an arm. Section 5.3. |
 | `probe` with a `check` | pure code. Fork the parent, attach a throwaway surface, apply overrides, drive a few train items, count in the traces. |
 | `probe` without a `check` | one short `probe` agent session that reads the traces. |
 | `experiment` (fix or merge work) | the full path below. |
@@ -719,6 +738,77 @@ re-drive change rate of the pass/fail rows is also the noise flip rate of
 the `guard_losses` stop rule (section 16). Under quality it is the noise
 flip rate of the guard half of the `residual` stop rule (section 16).
 
+### 5.3 Repeat measurements
+
+[`repeats.py`](../src/kiln_harness_tuner/repeats.py). The planner asks for
+one with a `repeat` item (`rc_id`, `eval_ids`, optional `max_items`,
+`reason`), on train only. It measures an existing run config again on the
+train items it has stored rows for, and compares each item with its stored
+row. It uses the re-drive of section 5.2: a clone of the run config (the
+same properties, a new id, named `REPEAT <item id> of <rc>`), each named eval's
+default config run on it, narrowed to the sample. There is no re-judge
+pass: the noise check measures judge noise alone.
+
+**The sample.** For each eval, the items with a stored train row that has
+a value on every comparable score. `max_items` takes the first N by a hash
+of the item id (`noise.sample_items`), so an arm and the baseline with the
+same stored items get the same sample. Each row carries `items_key`, a
+short hash of the compared items: two rows with the same key compared the
+same items.
+
+**What code refuses**, before any spend, with the item `failed_infra` and
+the reason: a run config the task does not have; a run config outside the
+model policy or on a model the preflight flagged this run
+(`require_policy`); a run config with no stored train row on any named eval (a
+`remeasure` comes first); and a run config that code made to measure or
+to probe (a `REPEAT …` or `NOISE …` clone, a `PROBE …` fork). The last rule
+holds everywhere a plan names a run config: an experiment whose
+`parent_rc_id` or `existing_rc_id` names one fails before any session; a
+probe whose `parent_rc_id` names one is answered `unclear` with the reason;
+a screening candidate whose parent or `rc_id` names one is not made. A plan
+carries at most four `repeat` items (`MAX_REPEATS_PER_PLAN`), never two on
+the same (run config, eval), and none in a probe phase.
+
+**Spend.** Before any spend, one line gives an estimate from the run
+config's own stored rows (`repeats.estimate`: one drive and one judgment
+for each sampled (eval, item)). It is an upper bound where evals share a
+V2 trace, and right where a legacy judge config drives inside its own job. The estimate must fit
+`budget.hard_max_usd`, the most one candidate may take (section 16, "The
+spending cap"), read when the item starts: what is left of the run
+budget after the holds of the candidates measured beside it. When it
+does not, the item ends `capped`, nothing is spent, and the reason gives
+the `max_items` that fits. While it runs, the item holds its estimate in
+`BudgetHolds`, so an arm measured beside it does not size its cap against
+the same dollars. The spend is booked as `spend` source `repeat`, in the
+provider lane.
+
+**The result.** One `RepeatRow` per (eval, score): `items`, `changed`
+(the outcome for pass/fail, read on the raw value at 0.5 as the statistics
+read it; the value for a rating), `improved` and `worsened` in the score's
+good direction, `mean_abs_change` for a rating, and each measurement's
+score on the compared items (`stored_score`, `repeat_score`: the pass rate
+for pass/fail, the raw mean for a rating). `repeat_index` counts the repeats of the
+same (run config, eval) in the run. Each repeat is compared with the stored
+rows, never with an earlier repeat.
+
+**Where it goes.** The rows stay in Kiln on the clone. The `repeat` event
+of the wave log holds the whole `RepeatResult`, with the clone's id, and
+the status fold keeps it (`RunStatus.repeats`) for the report's
+"Repeat measurements (code-computed)" appendix. `Ctx.train_repeats` holds
+the rows: every later planner gets them (`BatchPlanInput.train_repeats`),
+and an analyst gets the rows on its arm's run config, the parent and the
+baseline, for the evals of its bundle (`AnalysisInput.train_repeats`).
+Nothing goes to memory.
+
+**What it does not change.** No comparison, statistic, stop rule or
+promotion reads a clone's rows: the bundle and the val gate compare the
+first measurement of each side. A repeat changes neither `train_noise`
+nor the noise flip rate of the stop rules, which only the noise check
+sets: a repeat's sample is the planner's choice, not a fixed sample of the
+baseline. `repeats.repeat_rows` reads each repeat of a (run config, eval)
+back, by item. Nothing in the loop calls it yet: a rule that counts support
+across repeats starts there.
+
 ## 6. Splits
 
 The rule from [concepts.md](concepts.md), with the access matrix that enforces
@@ -1018,6 +1108,38 @@ the present baseline no longer shows (section 18.6): the `FIXED:` prefix,
 and one line that code composes, `- no longer shown on baseline <rc>
 (<date>): <basis>`. It writes nothing on an issue that is closed already.
 
+**Defect records** (`DefectRecord`, `RecordKind.EXTERNAL_DEFECT`) name a
+defect outside the harness: a tool that returns wrong data, stale data, a
+quota. No change to the run config can fix one, so it is not an issue, and
+no experiment is planned on it. A record is a task-scope memory with the
+one tag `external_defect`, the overview `FIX ELSEWHERE: <source> (<kind>):
+<what was seen>`, and `key: value` content lines: `source`, `defect`
+(`broken_tool`, `stale_data`, `quota` or `other`), `seen`, `checked` (how
+it was told from a harness problem), `items` (the train items whose traces
+show it), `blocked items` (the items among them that no harness change can
+make pass), `evals`, `run configs`, `issues`, `harness` (what a harness
+change can still do) and `recorded` (the role, the run, the date). Its one
+writer is the gateway operation `record_external_defect`, which the planner
+and the analyzer have. The operation accepts train item ids only, takes
+the evals from the train set, checks that each issue id is an issue record,
+and adds a report to the open record of the same source and kind instead of
+a second record: the ids are joined, the first `seen` text stays, and the
+later `seen` text becomes one `- ` line (the newest three are kept).
+`memory_create` refuses the tag and `memory_update` refuses such a record,
+so every record has the format that code reads back, and no agent resolves
+one. Two sessions that record the same defect at the same moment can write
+two records; the report then shows both. The owner resolves a record after
+the fix: `RESOLVED:` at the start of its overview (in any case), or a
+delete. A record keeps at most 30 item ids, the blocked ones first. `MemoryWriter.open_external_defects` reads
+the open records for the planner's input, for the defect guard (section
+3.2) and for the report (section 11). A failure card
+(`get_failure_cards`) names the open records that list its item
+(`defect_ids`, `blocked_by_defect`); that read is advisory. The baseline reviewer records none:
+it writes nothing and does not diagnose a failed item. It can name the
+smell `tools-on-a-live-server`, and the playbook
+`a-defect-outside-the-harness` tells the planner and the analyzer how to
+confirm a defect before they record it.
+
 Both caps are enforced by the API and clamped client-side before any write:
 `OVERVIEW_MAX_CHARS` and `CONTENT_MAX_CHARS` in `memory_schema.py`. The clamps
 are structure-aware — a replacement write keeps the head's identity lines and
@@ -1098,8 +1220,9 @@ and the planner can still plan an arm on it, with a reason.
 Agents do their own discovery writes — `lesson`, `dead_end`, a new `issue` —
 through the gateway's `memory_create` / `memory_update`, in the two scopes
 only. Lifecycle writes are code's alone by contract: the memory operations
-enforce the two scopes, refuse the `val` and `baseline` tags, and refuse
-any update of the `baseline` record. They do not check the record kind.
+enforce the two scopes, refuse the `val`, `baseline` and `external_defect`
+tags, and refuse any update of the `baseline` record. They do not check any
+other record kind.
 An agent cannot go around this guard with Kiln's own memory tools: the
 gateway refuses them in a code tool allowlist and in a new run config
 (section 12, "No tool that reaches Kiln's own state").
@@ -1347,6 +1470,23 @@ way.
   issues and the ones setup found with no eval binding. The
   section tells the owner to create each eval in the Kiln app, with a link
   to the Kiln docs on evals.
+  "## Fix elsewhere: defects outside the harness (code-computed)"
+  (`render_fix_elsewhere_appendix`) is there when the task has an open
+  defect record (section 8), from this run or from an earlier one. For
+  each record it gives the tool or the source and the kind of defect, what
+  was seen, how it was checked, the train items that show it with their
+  evals, the items that cannot pass until it is fixed, the run configs, the
+  issues that it explains, what a harness change can still do, each later
+  report of it, who recorded it and in which run, the memory id, and what
+  the defect guard did in this run (`RunStatus.defect_guard_actions`,
+  folded from the `defect_guard` events). It ends with how the owner
+  resolves a record. The records are read from memory when the report is
+  written (`RunStatus.external_defects`), on both report paths; the
+  fallback report reads once, without the retry ladder. When the read
+  fails, the rows are the one-line summaries of the records that agents
+  wrote in this run (`RunStatus.recorded_defects`, folded from the
+  `memory_written` events). The section does not depend on the report
+  agent: the agent gets the same records and only points at it.
   "## Design review" (`render_smells_appendix`) is there when a baseline of the
   run had a detection or a finding, or a review that was not done. For
   each baseline it gives the review's status line, the detections table
@@ -1521,7 +1661,9 @@ reads a list: it takes the last `"type": "result"` event.
      item and takes the input from the item, never from the agent — on a
      multi-turn or OpenEnv task as a one-item TRAIN eval job (section 16); an eval
      job runs split `train` on the eval's train items; memory writes stay in
-     the two scopes, and the `val` and `baseline` tags are code's. A new eval
+     the two scopes, and the `val` and `baseline` tags are code's. A defect
+     record (`record_external_defect`, section 8) names train items only, in
+     code's format. A new eval
      (`create_eval`) gets splits the gateway assigns; its val and test
      items are never readable back. There is no operation that changes
      settings or providers, and no operation for deletes, split edits or
@@ -1739,6 +1881,7 @@ src/kiln_harness_tuner/
   label_spread.py   for a classifier: the labels given beside the labels
                     expected, on train, and the collapse flag
   noise.py          the opt-in run-to-run noise check
+  repeats.py        the `repeat` item: a run config measured again
   quarantine.py     the start-up split check: held-out ids, stored results
   latency.py        per-item latency, the paired comparison, the drive pass
   model_policy.py   the (provider, model) policy and its checks
@@ -1845,6 +1988,9 @@ format. `test_smells.py` and `test_baseline_review.py` cover the detectors
 and the review step against the fake dispatcher and the fake Kiln, and
 `test_smell_issue_closing.py` covers the step that closes the smell issues
 of earlier baselines.
+`test_external_defects.py` covers the defect record's format, the gateway
+operation that writes it, the defect guard on a plan, and the report's
+"Fix elsewhere" section.
 
 **The packaging smoke test** (`tests/packaging/smoke_installed_wheel.py`)
 runs in CI, not under pytest, because the suite runs from the checkout and
@@ -3017,6 +3163,15 @@ latency not measured" (`rag_lever.NOT_MEASURED`, event `rag`, status
 parent's RAG tools is measured: the searches are left out of both arms.
 The sub-agent lever has a guard of the same kind; the two are to be joined
 in one rule.
+
+**A broken search.** None of the lever's dead ends is about a search that
+fails: a search call that returns an error is still a call, so the lever
+check says "applied", and the arm is measured. A search of a RAG config
+that existed before the run, which fails in the same way on several items,
+is a defect outside the harness that the planner or the analyzer records
+(the report's "Fix elsewhere" section, above). A failing config that the run created is a
+fault of its build: the lever document tells the planner to make another
+config, not to record a defect.
 
 **The run end.** After the loop, `close_rag_configs` reads the run's
 registry, archives each RAG config of the run that no run config of the

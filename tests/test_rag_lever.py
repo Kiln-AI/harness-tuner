@@ -1123,3 +1123,31 @@ class TestTheSpeedAndCostGuard:
         _outcome, ctx, _kiln = self._run_item(tmp_path, "quality", [])
         states = [f["state"] for k, f in ctx.log.events if k == "item_state"]
         assert "measuring" in states
+
+
+def test_the_rag_section_follows_fix_elsewhere_in_the_report(tmp_path):
+    """Both code sections render, Fix elsewhere first, with one title form."""
+    from kiln_harness_tuner.report import (
+        FIX_ELSEWHERE_APPENDIX_HEADING,
+        ReportWriter,
+    )
+    from kiln_harness_tuner.schemas import ExternalDefect
+
+    tracker = make_tracker()
+    writer = ReportWriter(tracker, "r1", tmp_path)
+    status = tracker.snapshot()
+    status.baseline_history = ["rc_base"]
+    status.rag_configs = [
+        RagConfigRecord(id=NEW_RAG, tool_id=f"kiln_tool::rag::{NEW_RAG}")
+    ]
+    status.external_defects = [
+        ExternalDefect(memory_id="m1", overview="the search API times out")
+    ]
+    text = Path(writer._write("# Report\n", status)).read_text()
+    fix, rag = (
+        text.index(FIX_ELSEWHERE_APPENDIX_HEADING),
+        text.index(RAG_APPENDIX_HEADING),
+    )
+    assert fix < rag
+    for heading in (FIX_ELSEWHERE_APPENDIX_HEADING, RAG_APPENDIX_HEADING):
+        assert heading.startswith("## ") and heading.endswith("(code-computed)")

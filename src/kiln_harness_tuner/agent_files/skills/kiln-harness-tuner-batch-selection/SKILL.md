@@ -14,7 +14,8 @@ input model is `BatchPlanInput`: `guidance` (kickoff human guidance, verbatim),
 passed, or the budget has room for one more wave only),
 `eval_sizes` (per active eval, the items your experiments can actually be
 measured on — see Eval economics), `train_detectability` and `train_noise`
-(per score, what the train rows can show — see Eval economics), and
+(per score, what the train rows can show — see Eval economics),
+`train_repeats` (this run's `repeat` items — see the item below), and
 `prior_rejected_summary` (the previous wave's `rejected_summary`, `null` on
 wave 1), and `gate_blocks` (this run's candidates the promotion
 gate blocked for copying eval text, each with its reasons — see Gate blocks
@@ -96,7 +97,7 @@ going looking.
   building is experimental and off by default. While it is off, plan no
   `eval_only` item and no fix with `needs_eval: true`: give each fix arm
   `needs_eval: false` and the `eval_id` of an eval that exists. Merge,
-  probe, measure and remeasure items are not affected.
+  probe, measure, remeasure and repeat items are not affected.
   Code drops an item that builds an eval before the wave runs. An issue
   that no eval measures is not a candidate while eval building is off: say
   so in `rejected_summary`, and the report tells the owner to create its
@@ -378,7 +379,9 @@ any idea),
 `hypothesis`, `experiment` overviews (verdicts since the last promotion —
 merge-eligible wins live here, and their `— PROMOTED` / `— REJECTED AT VAL`
 suffixes decide how a win may be reused: see Merge timing), project-scope
-`constraint` (incl. `OPEN:` records) and `lesson`.
+`constraint` (incl. `OPEN:` records) and `lesson`. Your input's
+`external_defects` lists the open defect records: see "Defects outside the
+harness" below before you choose target items.
 
 **Start from the failure cards. Never plan from a score alone.** Call
 `get_failure_cards` on the baseline for each eval you plan against
@@ -773,6 +776,45 @@ For each one:
   and the reviewer's confidence is not a measurement. An experiment
   decides.
 
+## Defects outside the harness
+
+A defect outside the harness is a tool that returns wrong data, stale data,
+or a quota. No change to the run config can fix it, so no experiment is
+spent on it. The owner fixes it, and the report tells the owner where.
+
+Your input's `external_defects` lists every open defect record of the task,
+from this run and from earlier runs. Each gives the `source`, the `kind`,
+what the traces show (`seen`), the train items that show it (`item_ids`),
+and the `blocked_item_ids`: the items that cannot pass while the defect is
+there. `issue_ids` names the issues whose failing items it explains.
+`harness` says what a harness change can still do, when the reporter named
+something.
+
+- Plan no fix arm whose aim is the defect itself.
+- Keep each blocked item out of `target_items`. Code removes one that you
+  name. Code drops an arm whose targets are all blocked.
+- On an issue that a record with blocked items names, plan a fix arm
+  only with `target_items` that no record blocks. They are your evidence
+  that a part of the issue is a harness problem. Code drops an arm on such an issue that names no
+  target item.
+- A blocked item stays in every measurement, so it can be among the
+  failing items of an arm's first block. When the blocked items are a
+  large part of an eval's failing items, an arm on that eval can stop
+  NOT LANDED for that reason alone. Weigh that before you plan the arm,
+  and say it in `predicted_effect`. A blocked item in `residual_misses` is
+  not a target for a different build.
+- `defect_guard_lines` lists what code did to earlier plans of this run. A
+  dropped item never ran: do not count it as an attempt.
+- Say in `rejected_summary` which issues wait for the owner's fix.
+
+When you find such a defect yourself in the failing traces, follow the
+playbook `references/playbooks/a-defect-outside-the-harness.md`
+of the `kiln-harness-tuner-knowledge` skill. It says how to tell the
+defect from a harness problem, and what a harness change can still do. Its
+last step is `record_external_defect` (`kiln-harness-tuner-gateway`). The
+record is the report to the owner: do not repeat it in `open_questions`.
+You cannot change or close a defect record. The owner resolves it.
+
 ## Step 2 — Weigh value and cost (reasoning, one short paragraph each)
 
 Per candidate: issue priority (`p0`–`p3`) and production reach; expected
@@ -839,7 +881,10 @@ the one issue that matters can be worth an arm — but say you saw the fact in
 train items, how often the same config scores differently when re-driven,
 and when re-judged; `noise_adjusted_wins` is the bar with that noise
 counted. Where it is well above `floor`, a win on that score needs a larger
-effect than the floor suggests. Both inputs are train-only.
+effect than the floor suggests. `train_repeats` gives each `repeat` item of
+this run (below) as rows: the same run config measured again, and how many
+items changed. Both kinds of noise row are train-only. Neither changes the
+other: a repeat never changes `train_noise` or the stop rules' flip rate.
 
 **Cap the prediction at the headroom**. A binary
 score cannot gain more than the baseline's failures: read the baseline's
@@ -871,8 +916,8 @@ more headroom can be impossible by construction on a near-ceiling baseline.
   measure in parallel; a wave with fewer arms than slots leaves the rest
   idle for the whole wave, and a wave is the loop's slowest unit. When you plan
   fewer arms than slots, either add a cheap arm on a non-contending surface — a skill attach, an
-  `existing_rc_id` resubmission, a `measure_issue_baseline`, a `remeasure`
-  — or name in `rejected_summary` the contention that forbids it. Price it
+  `existing_rc_id` resubmission, a `measure_issue_baseline`, a `remeasure`,
+  a `repeat` that a decision needs — or name in `rejected_summary` the contention that forbids it. Price it
   with `lever_costs` (this run's measured build tokens and time per
   technique, empty on wave 1; tokens, because the agents run on the agent
   CLI's own account and are not in the budget). Before any is measured, use the ORDER, which
@@ -1118,7 +1163,7 @@ Per experiment item:
   of one rejected rc is a concentration bet you have to argue for, not a
   default.)
 
-The two non-experiment item types are flatter — no build, no `evaluation_
+The non-experiment item types are flatter — no build, no `evaluation_
 target`, no promotion:
 
 - **`eval_only`** (`issue_memory_id`, `reason`) — commissions a **new** eval
@@ -1148,7 +1193,37 @@ target`, no promotion:
   refused a candidate on coverage (`gate_candidate_ineligible` /
   `promotion_blocked` events). Never rebuild a duplicate rc just to re-run
   its evals — that forks provenance and doubles build cost. `split` is
-  pinned to train.
+  pinned to train. On a run config whose rows are complete it drives
+  nothing and returns the same rows: it is not a repeat.
+- **`repeat`** (`rc_id`, `eval_ids`, optional `max_items`, `reason`) —
+  measures an **existing** run config **again** on train items it already
+  has stored rows for, in pure code. Code makes a clone (`REPEAT …`), so
+  each item is driven and judged again, and compares each item with its
+  stored row. `max_items` takes the first N items by a hash of the item id,
+  so an arm and the baseline with the same stored items get the same
+  sample (rows with the same `items_key` compared the same items); without
+  it, every stored item. The result reaches your next planning call in
+  `train_repeats`: per score, `changed` of `items`, `worsened` and
+  `improved`, and each measurement's score (`stored_score`, `repeat_score`:
+  the pass rate, or the mean for a rating). It is evidence about noise, never an arm: no experiment
+  record, no promotion, and the comparisons still use the first
+  measurement. Plan it when a decision rests on a small train difference
+  (3 or more paired items differ: on fewer, a repeat cannot help) and a
+  wrong call is costly (step 3 of the knowledge skill's
+  `references/playbooks/dealing-with-a-noisy-eval.md`): the arm and the
+  baseline, same evals, same `max_items`. Its
+  cost is about one measurement of its items (drives plus judgments) and
+  no build. Code estimates it from the run config's stored rows before any
+  spend; an estimate above the hard maximum for one candidate
+  (`measurement_prices.hard_max_usd`, lower when arms measured in the same
+  wave hold much of the budget) ends it CAPPED with nothing spent, and its
+  line names the `max_items` that fits.
+  At most 4 repeats in a plan, one per (run config, eval). Not in a probe
+  phase. Code refuses a repeat of a run config with no stored train row
+  (plan a `remeasure`), outside the model policy or on a model in
+  `flagged_models`, or made by code (a `REPEAT …`/`NOISE …` clone or a
+  `PROBE …` fork): those are never a parent, an `existing_rc_id`, a probe's
+  `parent_rc_id` or a screening candidate's parent or `rc_id` either.
 - **`probe`** (`question`, `method`, optional `parent_rc_id`, `max_drives`
   ≤ 6 default 3, optional `for_idea`, `reason`, optional `check`)
   — one yes-or-no question about a MECHANISM. No judge, no eval
