@@ -31,6 +31,7 @@ A class of failure seen in the traces of eval items.
 <!-- BEGIN GENERATED: playbooks-failure -->
 | Playbook | Applies to | Description |
 |---|---|---|
+| [a-defect-outside-the-harness](playbooks/a-defect-outside-the-harness.md) | tools | A tool is broken, its data is stale, or a quota stops it. No harness change fixes that. Tell it from a harness problem, do what the harness still can, then record it for the owner. |
 | [answers-not-grounded](playbooks/answers-not-grounded.md) | all | The answers need knowledge that is not in the agent's context - attach the source, then add scope discipline. A source behind a lookup tool can move into a skill. |
 | [change-the-surface-not-the-words](playbooks/change-the-surface-not-the-words.md) | all | Two text changes failed on one issue, or the failure is mechanical. Change what the model touches before the words it reads. A policy failure comes here only after two text arms failed. |
 | [classifier-collapses-to-one-class](playbooks/classifier-collapses-to-one-class.md) | classifier | A classifier gives one class to most inputs, also to inputs that expect another class. Find why the other classes lose their items before you change the model or its settings. |

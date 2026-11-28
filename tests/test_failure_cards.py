@@ -132,7 +132,7 @@ class TestTheCard:
         assert card["scores"] == {"accuracy": 0.0, "length": 1.0}
         assert card["clipped"] == []
         # The gateway, not the agent, names the split.
-        assert kiln.calls[-1][2] == {"split": "train"}
+        assert [c[2] for c in kiln.calls if c[1] == RESULTS] == [{"split": "train"}]
 
     def test_never_a_score_alone(self, tmp_path):
         gateway, _ = _gateway(tmp_path, ROWS)
