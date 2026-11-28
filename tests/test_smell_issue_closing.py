@@ -13,6 +13,7 @@ from fake_dispatcher import ok
 from test_baseline_review import finding, smell_memories
 from test_orchestrator import _promotion_scenario, decision, seed_baseline
 from test_smells import baseline_row, events, inputs, tool_ids
+from trace_detector_cases import run
 
 from kiln_harness_tuner.memory_schema import IssueState, issue_state, set_state_prefix
 from kiln_harness_tuner.orchestrator import orchestrate
@@ -41,7 +42,11 @@ from kiln_harness_tuner.smells.run import (
     earlier_issue_verdict,
     review_line,
 )
-from kiln_harness_tuner.smells.thresholds import LONG_PROMPT_CHARS, MANY_TOOLS
+from kiln_harness_tuner.smells.thresholds import (
+    LONG_PROMPT_CHARS,
+    MANY_TOOLS,
+    UNUSED_MIN_RUNS,
+)
 
 BY_ID = {d.id: d for d in DETECTORS}
 SURE = frozenset(BY_ID)
@@ -197,6 +202,13 @@ def test_a_detector_is_blind_when_it_cannot_read_what_it_needs():
         "long_tool_description",
         "long_skill_description",
         "old_model",
+        "small_skill",
+        # No stored train run: every detector that reads traces is blind.
+        "large_tool_result",
+        "repeated_call",
+        "run_near_limit",
+        "unused_tool",
+        "unused_skill",
     }
     # The two counts need only the run config.
     assert BY_ID["many_tools"].blind is None
@@ -206,11 +218,18 @@ def test_a_detector_is_blind_when_it_cannot_read_what_it_needs():
 def test_no_detector_is_blind_on_inputs_that_it_can_read():
     from datetime import date
 
+    # Stored train runs on enough items, with the usage of each call, and a
+    # model whose context window is known.
+    runs = [
+        run(f"item_{i}", ("lookup", {}, "row"), input_tokens=10)
+        for i in range(UNUSED_MIN_RUNS)
+    ]
     readable = DetectorInputs(
         rc_id="rc",
         properties={},
         texts=inputs().texts,
-        model=ModelFacts("openai", "m", "M", date(2026, 1, 1)),
+        trace_stats=runs,
+        model=ModelFacts("openai", "m", "M", date(2026, 1, 1), 1_000),
         run_date=date(2026, 2, 1),
     )
     assert not [d.id for d in DETECTORS if d.blind is not None and d.blind(readable)]
