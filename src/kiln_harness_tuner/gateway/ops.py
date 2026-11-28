@@ -68,6 +68,7 @@ from kiln_harness_tuner.kiln import (
 )
 from kiln_harness_tuner.kiln_names import kiln_name
 from kiln_harness_tuner.memory_schema import (
+    OWNER_QUESTION_TAG,
     DefectRecord,
     RecordKind,
     defect_is_resolved,
@@ -371,8 +372,10 @@ def _scope_ok(scope: str, state: State) -> None:
 
 
 def _code_tags_refused(tags: list[str]) -> None:
-    """Refuse a memory write that carries a tag only loop code writes."""
-    for tag in (VAL_MEMORY_TAG, BASELINE_MEMORY_TAG):
+    """Refuse a memory write that carries a tag only loop code writes. An
+    `owner_question` record holds the owner's answer, which each planner
+    reads as owner guidance, so an agent must not write one."""
+    for tag in (VAL_MEMORY_TAG, BASELINE_MEMORY_TAG, OWNER_QUESTION_TAG):
         if tag in tags:
             raise GatewayError(f"the `{tag}` tag is written by the loop's code only")
 
@@ -1159,7 +1162,7 @@ class Gateway:
                 f"memory {req.id} is the `baseline` record: only the loop's code "
                 "writes it"
             )
-        _code_tags_refused(req.tags or [])
+        _code_tags_refused([*current.tags, *(req.tags or [])])
         if RecordKind.EXTERNAL_DEFECT.value in [*current.tags, *(req.tags or [])]:
             raise GatewayError(DEFECT_WRITE_REFUSED)
         body = req.model_dump(exclude_none=True, exclude={"id"})

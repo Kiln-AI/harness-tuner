@@ -267,6 +267,9 @@ AUDITED_RC_TAG_PREFIX = "audited_rc_"
 # `smell`, `smell_<smell id>` and the `audited_rc_<id>` tag of the baseline
 # it reviewed. Bound to no eval: a smell is about the harness.
 SMELL_TAG = "smell"
+# An owner question (`owner_questions`): a task-scope `constraint` with this
+# tag, which only loop code writes; the gateway refuses it to agents.
+OWNER_QUESTION_TAG = "owner_question"
 SMELL_TAG_PREFIX = "smell_"
 # The machine binding between an eval and its issue memories (`eval_<eval_id>`).
 # Parsed for NUMERIC ids only — Kiln ids are numeric everywhere, and reading a
