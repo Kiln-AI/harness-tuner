@@ -218,6 +218,11 @@ class FixWork(BaseModel):
     #   of the split is never judged. Empty → no named block. Never test/val
     #   ids.
     target_items: list[str] = []
+    # The eval-input ids (train lane) the parent PASSES and this change
+    #   could break: the plan's risk prediction. They change no queue and no
+    #   stop rule. Code grades them, with `target_items`, after the train
+    #   measurement (`kiln_harness_tuner.predictions`). Never test/val ids.
+    at_risk_items: list[str] = []
     # The wave's out-of-the-box arm — chosen for the size of its
     #   possible win, not for confidence in it (a progressive-disclosure
     #   skill in place of a 52 KB prompt, a pipeline, a new surface). The
@@ -350,6 +355,128 @@ class MeasurementSummary(BaseModel):
     # the report's stop-reason appendix. Empty on an outcome written before.
     judged_per_eval: dict[str, int] = {}
     planned_per_eval: dict[str, int] = {}
+
+
+# The failure classes of the analysis skill: `config` is the only one a fix
+#   arm can move.
+FailureKind = Literal["config", "eval_data", "judge", "environment", "noise"]
+
+
+class FailureNote(BaseModel):
+    """What a reader saw in the trace of ONE failing TRAIN item: the two
+    parts of a failure card that code cannot make
+    (`kiln_harness_tuner.failure_notes`). The analyzer writes one for each
+    failing item it read on the candidate, and the planner for each failing
+    item it read on the baseline. Code stores them in the run folder, and
+    the gateway joins them to the cards of `get_failure_cards`."""
+
+    eval_id: str
+    item_id: str
+    kind: FailureKind
+    # The step that lost it, in one line: the message where the run went
+    #   wrong, and what came before it (before any tool call, with a call to
+    #   a named tool, after a named tool's result, at the final reply).
+    lost_at: str
+    # The failure pattern: a playbook id of the knowledge skill, or a few
+    #   words when no playbook fits.
+    pattern: str | None = None
+    # The run config whose trace the reader read, when it is not the one it
+    #   was asked about (the analyzer reading the parent's trace). Code keeps
+    #   it only when it is the candidate, its parent or the baseline.
+    run_config_id: str | None = None
+
+
+class RejectedIdea(BaseModel):
+    """One idea that failed at least once on one issue, counted by code from
+    the task's experiment records (`MemoryWriter.rejected_ideas`), over
+    every run on the task. `idea` is the lever of the arm, plus each
+    technique document its hypothesis names (`memory_schema.idea_key`).
+    `dropped`: the idea failed `IDEA_DROP_FAILURES` times on this issue and
+    never won on it. A dropped idea has a `dropped_idea` memory record."""
+
+    issue_memory_id: str
+    idea: str
+    failures: int
+    wins: int = 0
+    dropped: bool = False
+    # The failed arms, as their record labels (`EXP <MMDD>-<item>`).
+    arms: list[str] = []
+    dropped_memory_id: str | None = None
+
+
+class GradedItem(BaseModel):
+    """One item an arm's plan named, as the train measurement left it
+    (`kiln_harness_tuner.predictions`). `role` `fix` is one of the plan's
+    `target_items`, `at_risk` one of its `at_risk_items`.
+
+    - `fixed` / `still_failing`: a `fix` item the parent fails.
+    - `held` / `broke`: an `at_risk` item the parent passes.
+    - `wrong_side`: the parent's result is not what the role needs (a `fix`
+      item the parent does not fail, an `at_risk` item it does not pass).
+    - `not_measured`: the item is not in the arm's train queue, the arm
+      stopped before it, or the candidate has no row on it."""
+
+    item_id: str
+    role: Literal["fix", "at_risk"]
+    eval_id: str | None = None  # None with `not_measured`
+    result: Literal[
+        "fixed", "still_failing", "held", "broke", "wrong_side", "not_measured"
+    ]
+
+
+class PredictionGrade(BaseModel):
+    """An arm's item-level predictions, graded by code on the rows of its
+    train measurement, and the fix check on the same rows
+    (`kiln_harness_tuner.predictions`). Train rows only. Caution for the
+    analyzer and the next planner: it never sets `successful`."""
+
+    item_id: str
+    rc_id: str
+    complete: bool  # the measurement judged its whole queue
+    items: list[GradedItem] = []
+    # Every judged item with a parent result and a candidate row.
+    failing_judged: int = 0  # the parent fails
+    fixed: int = 0
+    passing_judged: int = 0  # the parent passes
+    broke: int = 0
+    # The breaks the plan did not name in `at_risk_items`, per eval.
+    other_breaks: dict[str, list[str]] = {}
+    # The fix check's break half: `broke` of `passing_judged`, one-sided
+    #   exact binomial against `noise_rate` (the mean over those items of
+    #   max(the run's noise flip rate, the item's fragility)) at `alpha`.
+    noise_rate: float | None = None
+    alpha: float | None = None
+    break_p: float | None = None
+    breaks_clear: bool = False
+    # The lines code writes on the experiment record, composed once.
+    lines: list[str] = []
+
+    def named(self, role: str, result: str) -> dict[str, list[str]]:
+        """The named items of one role and result, per eval (`-` when the
+        item was not measured)."""
+        out: dict[str, list[str]] = {}
+        for g in self.items:
+            if g.role == role and g.result == result:
+                out.setdefault(g.eval_id or "-", []).append(g.item_id)
+        return {e: sorted(v) for e, v in sorted(out.items())}
+
+    def count(self, role: str, *results: str) -> int:
+        return sum(1 for g in self.items if g.role == role and g.result in results)
+
+    @property
+    def targets_pass(self) -> bool | None:
+        """Every `fix` item with a result now passes. None when the plan
+        named none, or none was measured."""
+        graded = self.count("fix", "fixed", "still_failing")
+        if not graded:
+            return None
+        return self.count("fix", "still_failing") == 0
+
+    @property
+    def flagged(self) -> bool:
+        """The fix check's flag: a target item still fails, or the breaks
+        are clearly above noise."""
+        return self.targets_pass is False or self.breaks_clear
 
 
 class ResidualMiss(BaseModel):
@@ -1081,6 +1208,10 @@ class BatchPlan(BaseModel):
     #   of running a wave — mutually exclusive with items (validator below;
     #   planners can conflate it with "the run should end after my wave" and
     #   drop whole composed waves)
+    # What the planner saw in the failing baseline traces it read this wave,
+    #   one note for each item (`FailureNote`). Optional. Code stores them,
+    #   and the next planner gets them on its failure cards.
+    failure_notes: list[FailureNote] = []
 
     @model_validator(mode="after")
     def _loop_exit_means_nothing_to_do_now(self) -> BatchPlan:
@@ -1317,6 +1448,54 @@ class LatencyComparison(BaseModel):
     incomplete: bool = False
 
 
+class LabelCount(BaseModel):
+    """One class of a label field: how many train items expect it, and how
+    many got it."""
+
+    label: str
+    expected: int
+    predicted: int
+
+
+class LabelSpread(BaseModel):
+    """The spread of the labels that one run config gave, beside the spread
+    of the expected labels, for one label field of a classifier task
+    (`kiln_harness_tuner.label_spread`). TRAIN items only, and only the
+    items that have both an expected label and a stored output. The numbers
+    are counts; `collapsed` is a data flag that code computes from them,
+    like `significant`. No val: an expected label on val or test is never
+    read."""
+
+    rc_id: str
+    role: Literal["baseline", "candidate", "parent"]
+    output_field: str  # the field of the task output that holds the label
+    reference_key: str  # the key of an item's reference that holds the
+    #   expected label ("" when the reference is the label itself)
+    n_items: int
+    # The classes with a count, largest first, at most `SHOWN_CLASSES`
+    #   rows; `more_classes` is how many classes with a count are not shown.
+    classes: list[LabelCount]
+    more_classes: int = 0
+    predicted_outside: int = 0  # outputs with no value of the closed set
+    top_label: str  # the class that the run config gave most often
+    top_predicted_share: float
+    top_expected_share: float
+    # Of the items that expect another class, the net share that got
+    #   `top_label`: (predicted share - expected share) / (1 - expected
+    #   share), and 0 when that is below 0. 0: this class takes no items of
+    #   other classes. 1: every item got it. None when every item expects
+    #   `top_label`.
+    collapse_fraction: float | None = None
+    # Exact two-sided test on the items where the expected class and the
+    #   given class disagree about `top_label`. None when the items moved
+    #   into `top_label` do not outnumber the items moved out of it.
+    p_value: float | None = None
+    collapsed: bool = False  # collapse_fraction >= collapse_limit, and
+    #   p_value < the significance alpha
+    collapse_limit: float
+    fact: str  # the same numbers as one sentence
+
+
 class PerEvalResult(BaseModel):
     """Assembled by analysis.py (code) — one row per expanded (eval, score)
     pair."""
@@ -1432,6 +1611,11 @@ class AnalysisBundle(BaseModel):
     latency: LatencyComparison | None = None
     cost: LatencyComparison | None = None  # The same paired pass,
     #   per-request cost of the task call (metric cost_usd)
+    # A classifier task only (`kiln_harness_tuner.label_spread`): the spread
+    #   of the labels that the candidate gave on train, and the spread that
+    #   its parent gave, each beside the expected spread. Empty for a task
+    #   that is not a classifier, and when the check could not run.
+    label_spreads: list[LabelSpread] = []
 
 
 class IngredientOutcome(BaseModel):  # attribution rows
@@ -1484,6 +1668,10 @@ class ExperimentResult(BaseModel):  # analyze_experiment_results (train-side)
     #   FIXED: hides a known cure from planners, who skip FIXED: records).
     #   Rows naming any OTHER issue on a FixWork item stay informative-but-
     #   ignored (E4)
+    # One note for each failing item whose trace the analyzer read on the
+    #   candidate (`FailureNote`): the class of the failure and the step that
+    #   lost it. Code stores them for the planner's failure cards.
+    failure_notes: list[FailureNote] = []
 
 
 class RegressedIssue(BaseModel):
@@ -1557,6 +1745,10 @@ class ItemOutcome(BaseModel):
     #   timing — set when a timing rule of the engine stopped it
     speed_verdict: str | None = None  # the engine's stop line
     probe: ProbeResult | None = None  # a probe item's answer
+    # The arm's item-level predictions, graded on its train rows, and the
+    #   fix check (`kiln_harness_tuner.predictions`). None when nothing was
+    #   judged.
+    prediction: PredictionGrade | None = None
     # `kiln_harness_tuner.reference_check`: what the measured run config
     #   names and does not attach — a skill, or a tool the parent attached.
     #   Empty when the check found nothing or did not run.
@@ -1882,6 +2074,39 @@ class DetectionCheck(BaseModel):
     note: str = ""
 
 
+class EarlierSmellIssue(BaseModel):
+    """One open smell issue that the review of an earlier baseline wrote,
+    for the baseline reviewer to read again on the present baseline
+    (`smells.run.close_earlier_smell_issues`)."""
+
+    issue_id: str
+    smell: str  # the id of a smell document
+    rc_id: str  # the earlier baseline in which it was found
+    summary: str = Field(max_length=1200)  # what was seen then, and where
+
+
+class SmellIssueCheck(BaseModel):
+    """The baseline reviewer's reading of one earlier smell issue on the
+    present baseline."""
+
+    issue_id: str
+    shows: bool | None  # None: reading could not tell
+    note: str = ""
+
+
+class SmellIssueClosure(BaseModel):
+    """One smell issue of an earlier baseline that code closed, because the
+    present baseline no longer shows the smell. `closed_by`: `code` when
+    the detectors decide alone, `review` when the baseline reviewer read
+    the issue again. `basis` is composed by code."""
+
+    issue_id: str
+    smell: str
+    found_in_rc: str  # the earlier baseline in which it was found
+    closed_by: Literal["code", "review"]
+    basis: str
+
+
 class PlannerDetection(Detection):
     """One code detection as the planner gets it, with the baseline
     reviewer's reading of it (`DetectionCheck`), matched by smell and
@@ -1913,11 +2138,15 @@ class BaselineReviewInput(BaseModel):
     detections: list[Detection]
     samples: list[TraceSample]
     known_smells: list[str]  # the ids of every smell document
+    # The open smell issues of earlier baselines that need a reader: the
+    #   reviewer says whether the present baseline still shows each one.
+    earlier_issues: list[EarlierSmellIssue] = []
 
 
 class BaselineReviewResult(BaseModel):
     findings: list[SmellFinding] = []
     detection_checks: list[DetectionCheck] = []
+    issue_checks: list[SmellIssueCheck] = []
     notes: str = ""  # a design issue that fits no smell, in a few lines
 
 
@@ -1937,6 +2166,11 @@ class BaselineReview(BaseModel):
     issue_ids: list[str] = []
     detection_checks: list[DetectionCheck] = []
     notes: str = ""
+    # The reviewer's reading of each earlier smell issue in its input, and
+    #   the earlier smell issues that code closed on this baseline (any
+    #   status: the detectors run when the review does not).
+    issue_checks: list[SmellIssueCheck] = []
+    closed_issues: list[SmellIssueClosure] = []
 
 
 class BatchPlanInput(BaseModel):
@@ -1955,6 +2189,11 @@ class BatchPlanInput(BaseModel):
     #   on one issue → change surface class" rule reads this, not memory
     #   prose. Empty when nothing has been tried. Computed by code each wave.
     lever_attempts: dict[str, dict[str, int]] = {}
+    # Each idea that failed at least once on an issue, over every run on the
+    #   task, with its count (`RejectedIdea`). `dropped: true`: it failed
+    #   three times on that issue and never won on it. Code counts it from
+    #   the experiment records each wave. Empty when nothing failed.
+    rejected_ideas: list[RejectedIdea] = []
     prior_rejected_summary: str | None = None  # None on wave 1 — the one
     #   in-context carry; everything else the planner reads from memory
     # How many arms can build/measure at once,
@@ -2019,6 +2258,11 @@ class BatchPlanInput(BaseModel):
     # This run's arms the residual-minibatch gate stopped, with
     # the items still failing and the guards broken (`ResidualMiss`).
     residual_misses: list[ResidualMiss] = []
+    # This run's arms with their item-level predictions graded by code on
+    #   train rows, oldest first (`PredictionGrade`): what each arm's
+    #   `target_items` and `at_risk_items` did, the passing items it broke
+    #   that the plan did not name, and the fix check.
+    graded_predictions: list[PredictionGrade] = []
     # This run's candidates the gate BLOCKED for copying eval
     #   text, with the reasons (`GateBlock`). Earlier runs' blocks are on
     #   their experiment records (`- blocked at the val gate …`).
@@ -2048,6 +2292,13 @@ class BatchPlanInput(BaseModel):
     #   reviewer's reading of it when a review of this baseline read it.
     #   Empty when none was found.
     detections: list[PlannerDetection] = []
+    # A classifier task only (`kiln_harness_tuner.label_spread`): for each
+    #   label field, the spread of the labels that the PRESENT baseline
+    #   gave on train beside the spread of the expected labels. Train only,
+    #   recomputed every wave. `label_spread_note`: one line when the check
+    #   ran on no field, or left a field out, with the reason.
+    label_spreads: list[LabelSpread] = []
+    label_spread_note: str | None = None
 
 
 class EvalBuildInput(BaseModel):
@@ -2076,6 +2327,11 @@ class RcBuildInput(BaseModel):
     #   tool it does not attach — each finding names the reference and
     #   where it is. Empty on a first build.
     reference_findings: list[str] = []
+    # `kiln_harness_tuner.growth`: the same one rebuild when the built run
+    #   config adds more harness text to its parent's than the growth limit
+    #   allows — the one finding gives the sizes, the limit and the places
+    #   that added the most. Empty on a first build.
+    growth_findings: list[str] = []
 
 
 class ProbeTrainInput(BaseModel):
@@ -2110,6 +2366,10 @@ class AnalysisInput(BaseModel):
     #   names and does not attach. A failure on the cases that use such a
     #   name can be the build's breakage, not the lever.
     reference_findings: list[str] = []
+    # The item's `target_items` and `at_risk_items` graded on the arm's
+    #   train rows, and the fix check (`kiln_harness_tuner.predictions`).
+    #   Caution, never a verdict. None when nothing was judged.
+    prediction: PredictionGrade | None = None
     # The chars `memory_content` can take: the content cap less the lines
     # code adds at the verdict (`memory.verdict_room`). Over it, the
     # dispatcher asks the session to shorten, then code clamps. The default
@@ -2381,6 +2641,10 @@ class RunStatus(BaseModel):
     # The RAG configs this run created (`rag_configs` event, at the end of
     #   the run) — the report's RAG configs section.
     rag_configs: list[RagConfigRecord] = []
+    # The label spread of each run config that the check read
+    #   (`label_spread` events), by its rc id: the last read of each. Train
+    #   only. The report's label-spread section.
+    label_spreads_by_rc: dict[str, list[LabelSpread]] = {}
 
 
 class ReportInput(BaseModel):

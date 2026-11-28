@@ -26,7 +26,7 @@ import math
 import shutil
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -80,10 +80,17 @@ from kiln_harness_tuner.items import (
     call_with_retries,
     drop_eval_building_items,
     execute_plan_item,
+    store_failure_notes,
 )
 from kiln_harness_tuner.job_drives import run_config_tool_ids
 from kiln_harness_tuner.judge_copy import read_eval_texts
 from kiln_harness_tuner.kiln import KilnError
+from kiln_harness_tuner.label_spread import (
+    LabelSetup,
+    load_setup,
+    log_spreads,
+    run_config_spreads,
+)
 from kiln_harness_tuner.latency import (
     PairedPass,
     arm_line,
@@ -110,6 +117,7 @@ from kiln_harness_tuner.memory_schema import (
     ValRejection,
     ValRejectionKind,
     canonical_question,
+    idea_key,
 )
 from kiln_harness_tuner.model_catalog import Catalog
 from kiln_harness_tuner.model_policy import (
@@ -167,6 +175,7 @@ from kiln_harness_tuner.schemas import (
     GateBlock,
     IntegrityReviewInput,
     ItemOutcome,
+    LabelSpread,
     LatencyComparison,
     LeverCost,
     MergeWork,
@@ -176,6 +185,7 @@ from kiln_harness_tuner.schemas import (
     PromotionDecision,
     PromotionInput,
     RegressedIssue,
+    RejectedIdea,
     ScreenResult,
     TargetBlock,
     TrainDetectability,
@@ -409,6 +419,9 @@ class Ctx:
     # Arms the residual-minibatch gate stopped this run, for the
     # planner (`schemas.ResidualMiss`).
     residual_misses: list[Any] = field(default_factory=list)
+    # This run's arms with their item-level predictions graded on train
+    # rows, for the planner (`schemas.PredictionGrade`).
+    graded_predictions: list[Any] = field(default_factory=list)
     # Candidates the gate blocked this run for copying eval
     # text, for the planner (`schemas.GateBlock`).
     gate_blocks: list[GateBlock] = field(default_factory=list)
@@ -488,6 +501,18 @@ class Ctx:
     #   they were run on. Run again when a promotion moves the baseline.
     detections: list[Detection] = field(default_factory=list)
     detected_rc_id: str | None = None
+    # The detectors whose answer on that baseline is sure: each ran with no
+    #   error and could read what it needs. Only such a detector shows that
+    #   its smell is absent (`smells.run.close_earlier_smell_issues`).
+    sure_detectors: frozenset[str] = frozenset()
+    # The check of the spread of labels (`kiln_harness_tuner.label_spread`):
+    #   what it knows about the task (the label fields and the expected
+    #   labels of the train items), read from disk one time, and the train
+    #   eval inputs it may count. None until the first read.
+    label_setup: LabelSetup | None = None
+    label_train_ids: frozenset[str] = frozenset()
+    label_spread_said: set[str] = field(default_factory=set)  # the run
+    #   configs whose collapsed row already has its line on the terminal
     # The baseline reviewer (`smells.ensure_baseline_reviewed`): once for each
     #   baseline, after the detectors (cli: on, unless `--no-design-review`;
     #   other tests leave it off). `reviewed_rc_id`: the baseline the step
@@ -798,10 +823,12 @@ async def _run_loop(
         # The smell detectors, then the baseline reviewer, once for each
         # baseline: at wave 1, and on the wave after a promotion. It never
         # raises, apart from a quota error. A wrap-up wave runs the detectors
-        # only: no planner after it would read the review. The time limit is
+        # only: no planner after it would read the review. The step also
+        # closes the open smell issues of the earlier baselines of `lineage`
+        # that this baseline no longer shows. The time limit is
         # not checked again after the review: it is checked at wave
         # boundaries only, and the review is part of this wave.
-        await ensure_baseline_reviewed(ctx, baseline, wrap_up=wrap_up)
+        await ensure_baseline_reviewed(ctx, baseline, wrap_up=wrap_up, lineage=lineage)
 
         # The planning dispatch is a full agent session and the run's longest
         # silence (minutes with only the header printed) —
@@ -1024,7 +1051,11 @@ async def _dispatch_plan(
             eval_sizes,
             baseline_latency,
             detect_rows,
+            train_runs,
         ) = await _eval_train_sizes_and_latency(ctx, baseline.rc_id)
+        label_spreads, label_spread_note = await baseline_label_spreads(
+            ctx, baseline.rc_id, train_runs
+        )
         baseline_cost = None
         if is_efficiency(ctx.objective):
             # The fair numbers: the baseline driven judge-free on the fixed
@@ -1032,6 +1063,7 @@ async def _dispatch_plan(
             baseline_latency = await ensure_baseline_speed(ctx, baseline.rc_id)
             baseline_cost = ctx.baseline_cost.get(baseline.rc_id)
         lever_attempts = await _lever_attempts(ctx)
+        rejected_ideas = await _rejected_ideas(ctx, wave)
         models = await _allowed_models(ctx, baseline.rc_id)
         result = await call_with_retries(
             ctx.dispatch.batch_plan,
@@ -1041,6 +1073,7 @@ async def _dispatch_plan(
                 should_wrap_up=wrap_up,
                 eval_sizes=eval_sizes,
                 lever_attempts=lever_attempts,
+                rejected_ideas=rejected_ideas,
                 prior_rejected_summary=prior,
                 max_concurrent_agents=ctx.max_concurrent_agents,
                 lever_costs=lever_costs(ctx),
@@ -1061,6 +1094,7 @@ async def _dispatch_plan(
                 ),
                 screening_notes=list(ctx.screening_notes),
                 residual_misses=list(ctx.residual_misses),
+                graded_predictions=list(ctx.graded_predictions),
                 gate_blocks=list(ctx.gate_blocks),
                 measurement_prices=await measurement_prices(
                     ctx, baseline.rc_id, remaining_run_budget(ctx)
@@ -1088,6 +1122,8 @@ async def _dispatch_plan(
                 detections=planner_detections(
                     ctx.detections, ctx.baseline_reviews, ctx.detected_rc_id
                 ),
+                label_spreads=label_spreads,
+                label_spread_note=label_spread_note,
             ),
             backoffs=LOOP_DISPATCH_BACKOFFS,
             sleep=ctx.sleep,
@@ -1111,6 +1147,15 @@ async def _dispatch_plan(
         tokens=result.usage.tokens,
     )
     if result.data is not None:
+        _flag_dropped_ideas(ctx, result.data, rejected_ideas, wave)
+        # The planner's notes on the baseline failures it read.
+        store_failure_notes(
+            ctx,
+            result.data.failure_notes,
+            run_config_id=baseline.rc_id,
+            by="batch_plan",
+            source=f"w{wave}-{phase}",
+        )
         # Every plan the loop runs comes from here, so the wave that follows
         # (and its `wave_start` line) carries only the items that will run.
         kept = drop_eval_building_items(ctx, result.data.items, wave)
@@ -2946,18 +2991,27 @@ def _new_eval_refused(ctx: Ctx, eval_id: str) -> bool:
 
 
 async def _eval_train_sizes(ctx: Ctx, baseline_rc_id: str) -> dict[str, int]:
-    sizes, _latency, _rows = await _eval_train_sizes_and_latency(ctx, baseline_rc_id)
+    sizes, _latency, _rows, _runs = await _eval_train_sizes_and_latency(
+        ctx, baseline_rc_id
+    )
     return sizes
 
 
 async def _eval_train_sizes_and_latency(
     ctx: Ctx, baseline_rc_id: str
-) -> tuple[dict[str, int], LatencyComparison | None, list[TrainDetectability]]:
+) -> tuple[
+    dict[str, int],
+    LatencyComparison | None,
+    list[TrainDetectability],
+    list[dict[str, Any]],
+]:
     """Measurable train items per active eval, for `BatchPlanInput.eval_sizes`.
     Counted from the baseline's STORED train runs rather than the
     dataset's nominal size, because stored runs are what a comparison can
     actually pair, and a nominal count overstates exactly where coverage holes
-    make an undetectable bar most likely. Counted through
+    make an undetectable bar most likely. The last value is those stored
+    train rows themselves, every active eval together, for the check of the
+    spread of labels (`baseline_label_spreads`). Counted through
     `pairable_item_count`, not `len`, for the same reason one step down: the
     pairing is by item id, so duplicate records collapse and item-less records
     drop — a raw record count re-introduces the overstatement in the same
@@ -2974,10 +3028,11 @@ async def _eval_train_sizes_and_latency(
         active = await _active_evals(ctx)
     except KilnError:
         ctx.log.event("eval_sizes_unavailable")
-        return {}, None, []
+        return {}, None, [], []
     sizes: dict[str, int] = {}
     latencies: dict[str, float] = {}
     detect: list[TrainDetectability] = []
+    stored: list[dict[str, Any]] = []
     for eval_def, eval_config_id in active:
         eval_id = eval_def["id"]
         try:
@@ -2988,6 +3043,7 @@ async def _eval_train_sizes_and_latency(
             ctx.log.event("eval_size_unavailable", eval_id=eval_id)
             continue
         sizes[eval_id] = pairable_item_count(runs)
+        stored += runs
         latencies.update({f"{eval_id}:{k}": v for k, v in item_latencies(runs).items()})
         # What these same TRAIN rows can show, per score — the
         # planner's `train_detectability` (`kiln_harness_tuner.detectability`).
@@ -2998,7 +3054,33 @@ async def _eval_train_sizes_and_latency(
             ctx.train_split_sizes,
             runs=runs,
         )
-    return sizes, baseline_latency_summary(latencies), detect
+    return sizes, baseline_latency_summary(latencies), detect, stored
+
+
+async def baseline_label_spreads(
+    ctx: Ctx, rc_id: str, runs: Sequence[dict[str, Any]]
+) -> tuple[list[LabelSpread], str | None]:
+    """The planner's `label_spreads` and `label_spread_note` for the present
+    baseline (`kiln_harness_tuner.label_spread`), from the stored train rows
+    that the planning step has just read. Advisory, like the other planner
+    inputs: a failure gives no row and a note, never a lost wave."""
+    try:
+        rows = await run_config_spreads(ctx, rc_id, "baseline", [], runs=runs)
+        note = load_setup(ctx).note
+    except ProviderQuotaError:
+        raise
+    except Exception as exc:  # advisory: the plan goes on without the check
+        ctx.log.event("label_spread_failed", rc=rc_id, error=str(exc)[:300])
+        return [], f"the check failed ({type(exc).__name__})"
+    if ctx.label_setup is not None and ctx.label_setup.fields:
+        if not rows:
+            empty = (
+                "no train item has both an expected label and a stored output"
+                " of the baseline"
+            )
+            note = f"{empty}. {note}" if note else empty
+        log_spreads(ctx, rc_id, "baseline", rows, note)
+    return rows, note
 
 
 def baseline_latency_summary(latencies: dict[str, float]) -> LatencyComparison | None:
@@ -3644,6 +3726,84 @@ def lever_costs(ctx: Ctx) -> dict[str, LeverCost]:
         for technique, samples in ctx.build_samples.items()
         if samples
     }
+
+
+async def _rejected_ideas(ctx: Ctx, wave: int) -> list[RejectedIdea]:
+    """`BatchPlanInput.rejected_ideas`, and the three-failures rule: code
+    counts the failed arms of each idea on each issue from the experiment
+    records (`MemoryWriter.rejected_ideas`), and writes the `dropped_idea`
+    record of an idea that reached the count (`sync_dropped_ideas`), with
+    one `idea_dropped` event, or stamps it lifted after a win
+    (`idea_lifted`). A planned arm on a dropped idea is logged
+    (`_flag_dropped_ideas`), not removed. Advisory like `lever_attempts`: a
+    read or a write that fails is logged and the wave goes on."""
+    try:
+        ideas = await ctx.memory.rejected_ideas()
+    except KilnError:
+        ctx.log.event("rejected_ideas_unavailable")
+        return []
+    try:
+        written, lifted = await ctx.memory.sync_dropped_ideas(ideas)
+    except KilnError as exc:
+        ctx.log.event("memory_write_failed", write="dropped_idea", error=repr(exc))
+        written, lifted = [], []
+    for idea in lifted:
+        ctx.log.event(
+            "idea_lifted",
+            wave=wave,
+            issue_memory_id=idea.issue_memory_id,
+            idea=idea.idea,
+            memory_id=idea.dropped_memory_id,
+            line=(
+                f"idea no longer dropped: {idea.idea} on issue"
+                f" {idea.issue_memory_id}, after a win"
+            ),
+        )
+    for idea in written:
+        ctx.log.event(
+            "idea_dropped",
+            wave=wave,
+            issue_memory_id=idea.issue_memory_id,
+            idea=idea.idea,
+            failures=idea.failures,
+            arms=list(idea.arms),
+            memory_id=idea.dropped_memory_id,
+            line=(
+                f"idea dropped: {idea.idea} on issue {idea.issue_memory_id},"
+                f" after {idea.failures} failed arms"
+            ),
+        )
+    return ideas
+
+
+def _flag_dropped_ideas(
+    ctx: Ctx, plan: BatchPlan, ideas: list[RejectedIdea], wave: int
+) -> None:
+    """One `dropped_idea_planned` event for each planned fix arm whose idea
+    is dropped for its issue. Code does not remove the arm: the key of an
+    idea is coarse (`memory_schema.idea_key`), so the planner keeps the last
+    word, and the wave log shows that it used it. An arm on an existing run
+    config (`existing_rc_id`) is not a new attempt and is not flagged."""
+    dropped = {(i.issue_memory_id, i.idea) for i in ideas if i.dropped}
+    if not dropped:
+        return
+    for item in plan.items:
+        work = getattr(item, "work", None)
+        if not isinstance(work, FixWork) or work.existing_rc_id:
+            continue
+        idea = idea_key(work.technique, work.hypothesis)
+        if (work.issue_memory_id, idea) in dropped:
+            ctx.log.event(
+                "dropped_idea_planned",
+                wave=wave,
+                item_id=item.id,
+                issue_memory_id=work.issue_memory_id,
+                idea=idea,
+                line=(
+                    f"{item.id}: planned on a dropped idea ({idea} on issue"
+                    f" {work.issue_memory_id})"
+                ),
+            )
 
 
 async def _lever_attempts(ctx: Ctx) -> dict[str, dict[str, int]]:

@@ -156,6 +156,13 @@ going looking.
    When the hypothesis names target items, smoke on one or two of THOSE
    (list them in `change.smoke_items`) — a generic input cannot exercise the
    mechanism. Note the smoke outcome in `build_notes`.
+   When the item carries `at_risk_items`, smoke on one of those too. The
+   parent passes these items, and the planner expects that the change could
+   break them. Compare the output with the parent's on the same item. When
+   the change alters an answer that it has no reason to alter, the rule is
+   too wide: give it its condition before you return. After the train
+   measurement, code grades the target items and the at-risk items, and
+   writes on the record which passing items broke.
    **The smoke must show the mechanism ENGAGED**. A tool arm
    whose smoke traces carry zero `tool_calls`, a skill arm whose skill was
    never read, a params arm whose output is byte-identical to the parent's,
@@ -192,6 +199,11 @@ going looking.
 
 ## Train labels, and what you may not copy from them
 
+`get_failure_cards` gives one card for each train item a run config
+fails on an eval: the input, the output, what was expected, a matching
+success and, when a reader left one, a note on the step that lost it
+(`kiln-harness-tuner-gateway`, "Failure cards"). Call it with the item's
+`target_items` as `item_ids` to see what the arm is built to fix.
 `get_train_expected` returns a train item's expected output (the eval
 input's `reference`, what a code eval compares against) and its tags. Read
 it beside `get_train_results` to see what a failing item should have
@@ -229,7 +241,12 @@ prompt, to its input transform's template, to the text of its attached
 skills and to its code tools. It found
 text that memorises the train set or games the measurement — each finding
 quotes it. A finding that starts `exact match:` is a train string code found
-copied verbatim; the others are a reviewer's reading.
+copied verbatim. A finding that starts `trace copy:` is a run of eight or
+more words that code found in a train trace of the parent: in the judge's
+reason, in the agent's output or in a user turn. The others are a
+reviewer's reading. A build over the growth limit gets no review, only the
+code checks, so its rebuild is the first build the reviewer reads. For a `trace copy:` finding, state the rule behind the
+passage in your own words. Do not quote a trace.
 Build a NEW run config for the same item, from the same parent, with the
 same mechanism and without that text: replace a named entity, id, value or
 expected answer with the general rule or method behind it, and drop a
@@ -271,6 +288,25 @@ Write every rule in your own words on a first build too: never paste a judge
 prompt, a spec or an eval description into the prompt, a skill or a code
 tool, and never name an eval.
 
+## A rebuild after a growth refusal
+
+`rejected_rc_id` and `growth_findings` are set (with or without the findings
+of the other checks). Right after your earlier build, code measured the
+size of its WHOLE harness — the characters of the prompt and of the text
+files of the attached skills and code tools, and the bytes of their other
+files — and that of its parent. Your build added more than the limit for
+one change. The finding gives both sizes, the limit, and the places that
+added the most. A merge is one change too.
+
+Build a NEW run config for the same item, from the same parent, with the
+same mechanism and with less text: keep the rule or the method, and remove
+the data, the long lists and the repeated text. If the item needs a large
+body of reference material, say so in `build_notes`. Do not reuse
+`rejected_rc_id` and do not edit it. This is your only rebuild: if the new
+build is still over the limit, the experiment ends before it is measured.
+If the item cannot work with less text, that is the answer — return
+`failed_expected` and say so.
+
 ## A rebuild after a dangling reference
 
 `rejected_rc_id` and `reference_findings` are set (only when the
@@ -310,7 +346,9 @@ mention.
   those exact inputs before the full split. A prompt, skill or tool that
   names their record numbers, reference codes, person names or any value only
   those inputs contain would pass the trial by memorising them and fail
-  everything else — and val would then reject it. Fix the mechanism the
+  everything else — and val would then reject it. The same rule applies to
+  the item's `at_risk_items`: never write an exception for one of them by
+  its values. Fix the mechanism the
   hypothesis names (the route, the check, the rule); read the target
   traces to understand the failure, not to copy from them. Code checks
   this before any train spend: a reviewer reads what
