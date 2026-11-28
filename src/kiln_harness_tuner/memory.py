@@ -512,6 +512,7 @@ def verdict_content(stored: ExperimentView, content: str) -> str:
         "generality": stored.generality,
         "judge copy": stored.judge_copy,
         "reference check": stored.reference_check,
+        "growth": stored.growth,
     }
     for key in CARRIED_KEYS:
         value = carried[key]
@@ -970,6 +971,8 @@ class MemoryWriter:
                 head_to_head_group=work.head_to_head_group,
                 reused_rc_id=work.existing_rc_id,
                 wildcard=work.wildcard,
+                target_items=tuple(work.target_items),
+                at_risk_items=tuple(work.at_risk_items),
             )
             # The technique is bounded before the label is
             # composed, so the label never fills the overview cap.
@@ -1141,6 +1144,18 @@ class MemoryWriter:
             exp_mem_id, {"content": _append_experiment_content(record.content, line)}
         )
 
+    async def record_growth(self, exp_mem_id: str, finding: str) -> None:
+        """Append the growth limit's `growth:` line to the RUNNING record
+        (`kiln_harness_tuner.growth`): a build over the limit, the one
+        rebuild, or why the check could not run. Carried past the verdict
+        (`CARRIED_KEYS`), like the `generality:` line."""
+        record = await self._get_experiment(exp_mem_id)
+        self._require_move(record, ExperimentState.VERDICT, "record its check")
+        line = render_kv([("growth", head_value(finding, FINDING_MAX_CHARS))])
+        await self._patch(
+            exp_mem_id, {"content": _append_experiment_content(record.content, line)}
+        )
+
     async def record_residual(self, exp_mem_id: str, gate: ResidualGateResult) -> None:
         """Append the residual-minibatch gate's lines to the RUNNING record: the result,
         the items still failing and the guards broken — `eval: id, id; eval: id` — so
@@ -1153,6 +1168,17 @@ class MemoryWriter:
             f"residual still failing: {_by_eval(gate.still_failing)}",
             f"residual guards broke: {_by_eval(gate.broken_guards)}",
         ]
+        await self._patch(
+            exp_mem_id, {"content": _append_experiment_content(record.content, lines)}
+        )
+
+    async def record_prediction(self, exp_mem_id: str, lines: list[str]) -> None:
+        """Append the graded prediction and the fix check
+        (`kiln_harness_tuner.predictions.grade_lines`) to the RUNNING record
+        of an arm that a stop rule ended. A completed arm's lines go on its
+        verdict (`items._execute_plan_item`)."""
+        record = await self._get_experiment(exp_mem_id)
+        self._require_move(record, ExperimentState.VERDICT, "record its grade")
         await self._patch(
             exp_mem_id, {"content": _append_experiment_content(record.content, lines)}
         )
@@ -1720,6 +1746,43 @@ class MemoryWriter:
         )
         records = await self._get_many(s.id for s in summaries)
         return [IssueView.from_record(r) for r in records]
+
+    async def open_smell_issues(self, rc_ids: Iterable[str]) -> list[IssueView]:
+        """Every smell issue that is not closed and that was found in one of
+        the run configs `rc_ids`, hydrated. One listing read, and no read at
+        all when `rc_ids` is empty."""
+        wanted = {f"{AUDITED_RC_TAG_PREFIX}{rc_id}" for rc_id in rc_ids}
+        if not wanted:
+            return []
+        summaries = await self._list(
+            self.task_scope, [RecordKind.ISSUE.value, SMELL_TAG]
+        )
+        records = await self._get_many(
+            s.id
+            for s in summaries
+            if wanted & set(s.tags)
+            and issue_state(s.overview) not in ISSUE_TERMINAL_STATES
+        )
+        return [IssueView.from_record(r) for r in records]
+
+    async def close_smell(self, issue_id: str, rc_id: str, basis: str) -> bool:
+        """Close a smell issue of an earlier baseline that the baseline
+        `rc_id` no longer shows: the `FIXED:` prefix and one line with
+        `basis`, code's own sentence. False, and no write, when the issue is
+        closed already: the loop never rewrites a decided issue."""
+        issue = await self._get_issue(issue_id)
+        if issue.state in ISSUE_TERMINAL_STATES:
+            return False
+        await self._patch(
+            issue_id,
+            {
+                "overview": set_state_prefix(issue.overview, IssueState.FIXED),
+                "content": _append_content(
+                    issue.content, IssueNote.smell_gone(self._date(), rc_id, basis)
+                ),
+            },
+        )
+        return True
 
     async def record_smell(
         self, finding: SmellFinding, rc_id: str, *, title: str | None = None
