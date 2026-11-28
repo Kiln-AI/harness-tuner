@@ -73,10 +73,12 @@ from kiln_harness_tuner.status import RunStatusTracker
 from kiln_harness_tuner.sub_agents import (
     CREATED_FILE,
     LATENCY_NOT_MEASURED,
+    NO_REACH,
     SUB_AGENT_RUN_CONFIG_KIND,
     SUB_AGENT_TASK_KIND,
     SUB_AGENT_TOOL_KIND,
     CreatedSubAgent,
+    SubAgentReach,
     SubAgentUsage,
     calls_a_sub_agent,
     calls_by_tool,
@@ -84,6 +86,7 @@ from kiln_harness_tuner.sub_agents import (
     created_sub_agents,
     latency_measured,
     read_sub_agent,
+    read_sub_agent_reach,
     read_sub_agent_tree,
     read_sub_agent_usage,
     sub_agent_calls,
@@ -276,15 +279,119 @@ async def test_usage_that_kiln_wrote_on_the_tool_message_needs_no_saved_run():
 
 def test_the_cost_of_a_run_is_trusted_only_with_usage_on_every_tool_message():
     counted = _tool_message(usage={"cost": 0.02})
-    assert cost_measured(_run()) and latency_measured(_run())
-    assert cost_measured(_run(counted, counted))
-    assert not cost_measured(_run(counted, _tool_message()))
-    assert not cost_measured(_run(_tool_message(usage={})))
+    assert cost_measured(_run(), NO_REACH) and latency_measured(_run(), NO_REACH)
+    assert cost_measured(_run(counted, counted), NO_REACH)
+    assert not cost_measured(_run(counted, _tool_message()), NO_REACH)
+    assert not cost_measured(_run(_tool_message(usage={})), NO_REACH)
     # The latency of a run never holds a sub-agent's time, on any Kiln.
-    assert not latency_measured(_run(counted))
+    assert not latency_measured(_run(counted), NO_REACH)
     # A stored eval-run row is tested the same way.
-    assert cost_measured({"task_run_trace": json.dumps([counted])})
-    assert not cost_measured({"task_run_trace": json.dumps([_tool_message()])})
+    assert cost_measured({"task_run_trace": json.dumps([counted])}, NO_REACH)
+    assert not cost_measured(
+        {"task_run_trace": json.dumps([_tool_message()])}, NO_REACH
+    )
+
+
+# Kiln-AI/Kiln#2077 at 9c9314f28: the error message of a failed sub-agent
+# call has no `kiln_task_tool_data`, and it has a `usage` key only when the
+# sub-agent spent before it failed. A code tool's message has a `usage` key
+# when its code called a sub-agent that spent. An earlier Kiln writes no
+# `usage` on either.
+ASK = SubAgentReach(direct={"ask_expert": TOOL})
+VIA_CODE = SubAgentReach(via_code=frozenset({"lookup"}))
+
+
+def _call(call_id: str, name: str) -> dict:
+    return {
+        "role": "assistant",
+        "tool_calls": [{"id": call_id, "function": {"name": name, "arguments": "{}"}}],
+    }
+
+
+def _answer(call_id: str, usage: dict | None = None, error: bool = True) -> dict:
+    message = {
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": "Error: tool failed unexpectedly." if error else "an answer",
+    }
+    if usage is not None:
+        message["usage"] = usage
+    return message
+
+
+def test_a_failed_sub_agent_call_is_a_call():
+    spent = _run(_call("c9", "ask_expert"), _answer("c9", {"cost": 0.01}))
+    nothing = _run(_call("c9", "ask_expert"), _answer("c9"))
+
+    (call,) = sub_agent_calls(spent, ASK)
+    assert call.failed and call.tool_id == TOOL and call.usage == {"cost": 0.01}
+    assert calls_by_tool(nothing, ASK) == {TOOL: 1}
+    assert lever_evidence(nothing, ASK)["sub_agent_calls"] == {TOOL: 1}
+    # Without the run config's reach, only the `usage` key shows it.
+    assert calls_by_tool(nothing) == {}
+    assert not latency_measured(spent, NO_REACH)
+    # The sub-agent ran before it failed: its time is never in the run's.
+    assert not latency_measured(spent, ASK)
+    assert not latency_measured(nothing, ASK)
+    # Kiln added what it spent to the run: the cost stands.
+    assert cost_measured(spent, ASK)
+    # No `usage`: an earlier Kiln dropped the spend, or it spent nothing.
+    # Code cannot tell which, so the cost is withheld.
+    assert not cost_measured(nothing, ASK)
+
+
+def test_a_code_tool_that_can_call_a_sub_agent_is_guarded_too():
+    called = _run(_call("c3", "lookup"), _answer("c3", {"cost": 0.02}, error=False))
+    silent = _run(_call("c3", "lookup"), _answer("c3", error=False))
+
+    assert not latency_measured(called, VIA_CODE)
+    assert not latency_measured(silent, VIA_CODE)
+    assert cost_measured(called, VIA_CODE)
+    # The code may have called the sub-agent on a Kiln that drops the spend.
+    assert not cost_measured(silent, VIA_CODE)
+    # It is no sub-agent call for the lever check.
+    assert calls_by_tool(called, VIA_CODE) == {}
+    # A tool that reaches no sub-agent changes nothing.
+    other = _run(_call("c4", "search"), _answer("c4", error=False))
+    assert latency_measured(other, VIA_CODE) and cost_measured(other, VIA_CODE)
+
+
+def test_tools_that_cannot_be_read_withhold_both():
+    unread = SubAgentReach(known=False)
+    assert unread.reaches
+    tool_call = _run(_call("c4", "search"), _answer("c4", error=False))
+    assert not latency_measured(tool_call, unread)
+    assert not cost_measured(tool_call, unread)
+    # A run that called no tool at all called no sub-agent.
+    assert latency_measured(_run(), unread) and cost_measured(_run(), unread)
+    # No trace: a run config that can call a sub-agent may have called one.
+    assert not latency_measured({"usage": {}}, ASK)
+    assert not cost_measured({"usage": {}}, ASK)
+    assert latency_measured({"usage": {}}, NO_REACH)
+
+
+async def test_the_reach_of_a_run_config_is_read_from_its_tools():
+    kiln = FakeKiln()
+    kiln.add_sub_agent(SERVER, SUB_TASK, SUB_RC, tool_name="ask_expert")
+    kiln.code_tools = [
+        {"id": "c1", "tool_function_name": "lookup", "tool_allowlist": ["c::w"]},
+        {"id": "c2", "tool_function_name": "wrap", "tool_allowlist": [TOOL]},
+        {
+            "id": "c3",
+            "tool_function_name": "outer",
+            "tool_allowlist": ["kiln_tool::code::c2"],
+        },
+    ]
+    code = [f"kiln_tool::code::{i}" for i in ("c1", "c2", "c3")]
+    reach = await read_sub_agent_reach(kiln.call, PROJECT, _props(TOOL, *code))
+    assert reach.direct == {"ask_expert": TOOL}
+    # A code tool reaches a sub-agent through its allowlist, nested too.
+    assert reach.via_code == {"wrap", "outer"}
+    assert reach.known
+    assert await read_sub_agent_reach(kiln.call, PROJECT, _props()) == NO_REACH
+    # A tool that cannot be read is not a guess.
+    gone = await read_sub_agent_reach(kiln.call, PROJECT, _props("kiln_tool::code::c9"))
+    assert not gone.known and gone.reaches
 
 
 def test_a_stored_eval_run_shows_its_sub_agent_calls_too():
@@ -422,6 +529,48 @@ async def test_a_drive_with_no_trace_of_a_sub_agent_run_config_is_withheld(
     assert drives.unmeasured_cost == {"rc_cand"}
     # A run config with no sub-agent and no trace keeps its numbers.
     assert set(drives.latencies["rc_base"].values()) == {300.0}
+
+
+async def test_a_drive_whose_sub_agent_call_failed_is_withheld(tmp_path):
+    """The error message of a failed call has no `kiln_task_tool_data`. The
+    drive still called the sub-agent: its latency is withheld, its cost is
+    withheld unless the message has `usage`, and the lever check counts
+    the call."""
+    ctx, inputs = _drive_ctx(tmp_path)
+    ctx.kiln.add_sub_agent(SERVER, SUB_TASK, SUB_RC, tool_name="ask_expert")
+    with_sub = _rc("rc_cand")
+    with_sub["run_config_properties"]["tools_config"] = {"tools": [TOOL]}
+    ctx.kiln.run_configs = [_rc("rc_base"), with_sub]
+    ctx.kiln.run_handler = lambda _body: _run(
+        _call("c9", "ask_expert"), _answer("c9"), cost=0.0001, latency=10
+    )
+    drives = await timed_drives(ctx, ["rc_base", "rc_cand"], inputs, "x")
+
+    assert drives.latencies["rc_cand"] == {} and drives.costs["rc_cand"] == {}
+    assert drives.unmeasured_latency == {"rc_cand"}
+    assert drives.unmeasured_cost == {"rc_cand"}
+    assert drives.evidence["rc_cand"][inputs[0].id]["sub_agent_calls"] == {TOOL: 1}
+    # The baseline attaches no sub-agent: the same trace is a plain tool call.
+    assert set(drives.latencies["rc_base"].values()) == {10.0}
+
+
+async def test_a_drive_through_a_code_tool_that_can_call_a_sub_agent(tmp_path):
+    """A code tool whose allowlist holds a `kiln_task::` tool can call the
+    sub-agent from its code. With the Kiln fix, the code tool's message
+    has the sub-agent's `usage`, and the run's cost holds it."""
+    ctx, inputs = _drive_ctx(tmp_path)
+    ctx.kiln.code_tools = [
+        {"id": "c1", "tool_function_name": "lookup", "tool_allowlist": [TOOL]}
+    ]
+    wraps = _rc("rc_cand")
+    wraps["run_config_properties"]["tools_config"] = {"tools": ["kiln_tool::code::c1"]}
+    ctx.kiln.run_configs = [wraps]
+    ctx.kiln.run_handler = lambda _body: _run(
+        _call("c3", "lookup"), _answer("c3", {"cost": 0.02}, error=False), cost=0.03
+    )
+    drives = await timed_drives(ctx, ["rc_cand"], inputs, "x")
+    assert drives.unmeasured_latency == {"rc_cand"}
+    assert set(drives.costs["rc_cand"].values()) == {0.03}
 
 
 async def test_a_baseline_that_calls_a_sub_agent_is_a_lower_bound(tmp_path):
@@ -642,6 +791,36 @@ async def test_stored_runs_that_hold_the_sub_agents_usage_keep_their_cost():
     (analysis,) = ctx.dispatch.calls_to("analyze_experiment_results")
     assert all(r.latency is None for r in analysis.bundle.per_eval)
     assert all(r.cost is not None for r in analysis.bundle.per_eval)
+
+
+async def test_stored_runs_with_a_failed_sub_agent_call_have_no_passive_numbers():
+    """A stored eval run names the run config it ran. Its failed sub-agent
+    call is known by the name of the tool that run config attaches."""
+    ctx = make_ctx()
+    ctx.kiln.add_sub_agent(SERVER, SUB_TASK, SUB_RC, tool_name="ask_expert")
+    ctx.kiln.run_configs = [
+        _attaches("rc_base", BASE_PROMPT),
+        _attaches("rc_new", BASE_PROMPT + " Check the manifest first.", TOOL),
+    ]
+    seed_measurement(ctx.kiln)
+    failed = json.dumps([_call("c9", "ask_expert"), _answer("c9")])
+    for (_eval, rc, _split), rows in (
+        *ctx.kiln.results.items(),
+        *ctx.kiln.pending.items(),
+    ):
+        for row in rows:
+            row["task_run_usage"] = {"cost": 0.01, "total_llm_latency_ms": 300}
+            row["task_run_config_id"] = rc
+            if rc == "rc_new":
+                row["task_run_trace"] = failed
+    ctx.dispatch.queue("create_experiment_rc", _built("rc_new"))
+    ctx.dispatch.queue("generality_review", _review())
+    ctx.dispatch.queue("analyze_experiment_results", ok(make_result()))
+    await execute_plan_item(ctx, fix_item(), BASELINE, ["rc_base"], 1)
+
+    (analysis,) = ctx.dispatch.calls_to("analyze_experiment_results")
+    assert all(r.latency is None for r in analysis.bundle.per_eval)
+    assert all(r.cost is None for r in analysis.bundle.per_eval)
 
 
 # ---- the model policy ----

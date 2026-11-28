@@ -76,6 +76,7 @@ _TASK_RUN_PATH = re.compile(
     r"^/api/projects/(?P<pid>[^/]+)/tasks/(?P<tid>[^/]+)/runs/(?P<rid>[^/]+)$"
 )
 _CODE_TOOLS_PATH = re.compile(r"^/api/projects/(?P<pid>[^/]+)/code_tools$")
+_CODE_TOOL_PATH = re.compile(r"^/api/projects/(?P<pid>[^/]+)/code_tools/(?P<id>[^/]+)$")
 _SKILLS_PATH = re.compile(r"^/api/projects/(?P<pid>[^/]+)/skills$")
 _CODE_TRUST_PATH = re.compile(r"^/api/projects/(?P<pid>[^/]+)/add_code_trust$")
 _MEMORIES_BY_IDS_PATH = re.compile(r"^/api/projects/(?P<pid>[^/]+)/memories/by_ids$")
@@ -846,6 +847,11 @@ class FakeKiln:
                     raise KilnAPIError(method, url_path, 500, {"detail": "drive 500"})
                 return response
             return make_probe_run()
+        if (m := _CODE_TOOL_PATH.match(url_path)) and method.upper() == "GET":
+            row = next((r for r in self.code_tools if r.get("id") == m["id"]), None)
+            if row is None:
+                raise KilnAPIError(method, url_path, 404, {"detail": "no code tool"})
+            return dict(row)
         if _CODE_TOOLS_PATH.match(url_path):
             if method.upper() == "POST":
                 row = {**(body or {}), "id": f"tool_{len(self.code_tools) + 1}"}

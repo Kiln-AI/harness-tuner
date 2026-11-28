@@ -15,6 +15,9 @@ own code both use it, so they agree on what a sub-agent is:
   sub-agent's model and its text from here.
 - `sub_agent_calls`: the calls of sub-agent tools that a task run's trace
   shows. This is the evidence that the lever was applied.
+- `read_sub_agent_reach`: the tools by which a run of one run config can
+  call a sub-agent: each attached `kiln_task::` tool, and each attached
+  code tool whose allowlist reaches one.
 - `latency_measured`, `cost_measured`: whether a run's latency and cost
   are those of the whole request. The tests of the guard, per run.
 - `read_sub_agent_usage`: what one task run shows of its sub-agents' usage,
@@ -28,9 +31,15 @@ parent's trace names it (`kiln_task_tool_data`:
 when it saves the parent's run: the run endpoint does, an eval job does
 not, and the run id is then `None`. With that Kiln change, a run's `usage`
 holds the tokens and the cost of each sub-agent call, in an eval job too,
-and the tool message carries a `usage` key. The tuner reads cost from the
-same place as before and never adds the two itself. It trusts the cost of
-a run that calls a sub-agent only when each such tool message has that key.
+and the tool message carries a `usage` key. The same Kiln change puts a
+`usage` key on two more tool messages, with no `kiln_task_tool_data`: the
+error message of a failed sub-agent call that spent before it failed, and
+the message of a code tool whose code called a sub-agent. A sub-agent call
+that fails before it spends, and every failed call on an earlier Kiln,
+leaves no mark but the call itself. The tuner reads cost from the same
+place as before and never adds a sub-agent's usage itself. It trusts the
+cost of a run only when each tool message that answers a call of a
+sub-agent, or of a code tool that can call one, has that key.
 
 **Latency.** `usage.total_llm_latency_ms` is the time of the run's own
 model calls, on every Kiln. The time of a sub-agent is never in it, so the
@@ -44,12 +53,13 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
 from typing import Any
 
 from kiln_harness_tuner.kiln import KilnAPIError, KilnError
+from kiln_harness_tuner.restrictions import CODE_TOOL_PREFIX as CODE_TOOL
 
 Call = Callable[..., Awaitable[Any]]
 
@@ -294,48 +304,205 @@ class SubAgentCall:
     task_id: str
     run_id: str | None
     usage: Mapping[str, Any] | None = None
+    # A call that the tool message answers with an error: Kiln wrote no
+    # `kiln_task_tool_data`, and `task_id` is "".
+    failed: bool = False
 
 
-def sub_agent_calls(run: Mapping[str, Any]) -> list[SubAgentCall] | None:
-    """The sub-agent calls in a task run's trace, in order. None when the
-    run has no trace: then the calls are not known. A stored eval-run row
-    is read too (`task_run_trace`, a list or its JSON text). The proof of a
-    call is the parent's tool message: in an eval job no run of the
-    sub-agent is saved."""
+@dataclass(frozen=True)
+class SubAgentReach:
+    """The tools by which a run of one run config can call a sub-agent, by
+    the function name that the model calls. `direct`: name -> the
+    `kiln_task::` tool id. `via_code`: the names of the attached code tools
+    whose allowlist reaches a `kiln_task::` tool, `MAX_USAGE_DEPTH` levels
+    down. `known`: False when a Kiln task tool or a code tool of the run
+    config could not be read; then any tool call may reach a sub-agent."""
+
+    direct: Mapping[str, str] = field(default_factory=dict)
+    via_code: frozenset[str] = frozenset()
+    known: bool = True
+
+    @property
+    def names(self) -> frozenset[str]:
+        return frozenset(self.direct) | self.via_code
+
+    @property
+    def reaches(self) -> bool:
+        """Can a run of this run config call a sub-agent?"""
+        return bool(self.direct or self.via_code) or not self.known
+
+
+NO_REACH = SubAgentReach()
+
+
+async def read_sub_agent_reach(
+    call: Call, project_id: str, props: Any, depth: int = MAX_USAGE_DEPTH
+) -> SubAgentReach:
+    """The tools of run-config properties that can call a sub-agent
+    (`SubAgentReach`). Reads the saved tool server of each `kiln_task::`
+    tool and the record of each code tool. A read that fails gives
+    `known=False`: the guard then withholds, it never guesses."""
+    direct: dict[str, str] = {}
+    via_code: set[str] = set()
+    known = True
+    project = f"/api/projects/{project_id}"
+
+    async def code_tool(tool_id: str) -> dict[str, Any]:
+        row = await call("GET", f"{project}/code_tools/{tool_id[len(CODE_TOOL) :]}")
+        return row if isinstance(row, dict) else {}
+
+    async def code_reaches(allowlist: Any, left: int) -> bool:
+        tools = [str(t) for t in allowlist] if isinstance(allowlist, list) else []
+        if any(t.startswith(KILN_TASK_TOOL_PREFIX) for t in tools):
+            return True
+        if left <= 1:
+            return False
+        for tool_id in tools:
+            if tool_id.startswith(CODE_TOOL):
+                row = await code_tool(tool_id)
+                if await code_reaches(row.get("tool_allowlist"), left - 1):
+                    return True
+        return False
+
+    for tool_id in dict.fromkeys(tool_ids_of(props)):
+        try:
+            if tool_id.startswith(KILN_TASK_TOOL_PREFIX):
+                sub = await read_sub_agent(call, project_id, tool_id, with_task=False)
+                if sub is None or not sub.tool_name:
+                    known = False
+                else:
+                    direct[sub.tool_name] = tool_id
+            elif tool_id.startswith(CODE_TOOL):
+                row = await code_tool(tool_id)
+                name = row.get("tool_function_name")
+                if not isinstance(name, str) or not name:
+                    known = False
+                elif await code_reaches(row.get("tool_allowlist"), depth):
+                    via_code.add(name)
+        except KilnError:
+            known = False
+    return SubAgentReach(direct, frozenset(via_code), known)
+
+
+async def rc_reach(
+    call: Call, project_id: str, task_id: str, rc_id: str
+) -> SubAgentReach:
+    """`read_sub_agent_reach` of a run config of the task, by its id. A run
+    config that is not found, or a listing that fails, gives
+    `known=False`."""
+    try:
+        rows = _rows(
+            await call("GET", f"/api/projects/{project_id}/tasks/{task_id}/run_configs")
+        )
+    except KilnError:
+        return SubAgentReach(known=False)
+    row = next((r for r in rows if str(r.get("id")) == rc_id), None)
+    if row is None:
+        return SubAgentReach(known=False)
+    return await read_sub_agent_reach(
+        call, project_id, row.get("run_config_properties")
+    )
+
+
+def _trace_of(run: Mapping[str, Any]) -> list[Any] | None:
+    """The run's trace, or a stored eval-run row's (`task_run_trace`, a
+    list or its JSON text). None when there is none."""
     trace = run.get("trace") or run.get("task_run_trace")
     if isinstance(trace, str):
         try:
             trace = json.loads(trace)
         except ValueError:
             return None
-    if not isinstance(trace, list):
+    return trace if isinstance(trace, list) else None
+
+
+def _called(trace: list[Any]) -> dict[str, str]:
+    """tool call id -> the function name that the model called."""
+    names: dict[str, str] = {}
+    for message in trace:
+        if not isinstance(message, Mapping) or message.get("role") != "assistant":
+            continue
+        calls = message.get("tool_calls")
+        for tool_call in calls if isinstance(calls, list) else []:
+            if not isinstance(tool_call, Mapping):
+                continue
+            fn = tool_call.get("function")
+            name = fn.get("name") if isinstance(fn, Mapping) else tool_call.get("name")
+            if tool_call.get("id") is not None:
+                names[str(tool_call["id"])] = str(name or "")
+    return names
+
+
+def calls_no_tool(run: Mapping[str, Any]) -> bool:
+    """Does the run's trace show that it called no tool at all? Such a run
+    called no sub-agent, whatever its run config attaches. False when the
+    run has no trace."""
+    trace = _trace_of(run)
+    if trace is None:
+        return False
+    return not any(
+        isinstance(m, Mapping)
+        and (
+            m.get("role") == "tool"
+            or (m.get("role") == "assistant" and m.get("tool_calls"))
+        )
+        for m in trace
+    )
+
+
+def _usage_of(message: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    usage = message.get("usage")
+    return usage if isinstance(usage, Mapping) and usage else None
+
+
+def sub_agent_calls(
+    run: Mapping[str, Any], reach: SubAgentReach = NO_REACH
+) -> list[SubAgentCall] | None:
+    """The sub-agent calls in a task run's trace, in order. None when the
+    run has no trace: then the calls are not known. A stored eval-run row
+    is read too. The proof of a call is the parent's tool message: in an
+    eval job no run of the sub-agent is saved. A tool message with
+    `kiln_task_tool_data` is a call that answered. With `reach`, a tool
+    message that answers a call of one of its `direct` names, with no such
+    data, is a call that failed (`failed=True`)."""
+    trace = _trace_of(run)
+    if trace is None:
         return None
+    called = _called(trace) if reach.direct else {}
     calls: list[SubAgentCall] = []
     for message in trace:
-        data = message.get(TOOL_DATA_KEY) if isinstance(message, Mapping) else None
+        if not isinstance(message, Mapping):
+            continue
+        data = message.get(TOOL_DATA_KEY)
         if not isinstance(data, str):
+            name = called.get(str(message.get("tool_call_id")))
+            if message.get("role") == "tool" and name in reach.direct:
+                calls.append(
+                    SubAgentCall(
+                        reach.direct[name], "", None, _usage_of(message), failed=True
+                    )
+                )
             continue
         parts = data.split(TOOL_DATA_SEPARATOR)
         if len(parts) != 4:
             continue
         _project, tool_id, task_id, run_id = parts
         saved = run_id and run_id != "None"
-        usage = message.get("usage")
         calls.append(
             SubAgentCall(
-                tool_id,
-                task_id,
-                run_id if saved else None,
-                usage if isinstance(usage, Mapping) and usage else None,
+                tool_id, task_id, run_id if saved else None, _usage_of(message)
             )
         )
     return calls
 
 
-def calls_by_tool(run: Mapping[str, Any]) -> dict[str, int] | None:
-    """tool id -> how many times the run called that sub-agent. None when
-    the run has no trace."""
-    calls = sub_agent_calls(run)
+def calls_by_tool(
+    run: Mapping[str, Any], reach: SubAgentReach = NO_REACH
+) -> dict[str, int] | None:
+    """tool id -> how many times the run called that sub-agent, a failed
+    call included when `reach` names the tool. None when the run has no
+    trace."""
+    calls = sub_agent_calls(run, reach)
     if calls is None:
         return None
     counts: dict[str, int] = {}
@@ -354,30 +521,70 @@ LATENCY_NOT_MEASURED = (
 )
 
 
-def calls_a_sub_agent(run: Mapping[str, Any]) -> bool:
-    """Does the run's trace (or the eval-run row's) show a sub-agent call?"""
-    return bool(sub_agent_calls(run))
+def calls_a_sub_agent(run: Mapping[str, Any], reach: SubAgentReach = NO_REACH) -> bool:
+    """Does the run's trace (or the eval-run row's) show a sub-agent call,
+    a failed one included when `reach` names the tool?"""
+    return bool(sub_agent_calls(run, reach))
 
 
-def latency_measured(run: Mapping[str, Any]) -> bool:
-    """Is the run's latency the latency of the whole request? Never when
-    it calls a sub-agent: `usage.total_llm_latency_ms` is the time of the
-    run's own model calls, on every Kiln, and Kiln stores no wall-clock
-    time of a run."""
-    return not calls_a_sub_agent(run)
+def latency_measured(run: Mapping[str, Any], reach: SubAgentReach) -> bool:
+    """Is the run's latency the latency of the whole request?
+    `usage.total_llm_latency_ms` is the time of the run's own model calls,
+    on every Kiln, and Kiln stores no wall-clock time of a run. So it is
+    not, when the run may have called a sub-agent: a tool message with
+    `kiln_task_tool_data` or with `usage` (a tool that spent on models), a
+    call of a tool that `reach` names (a failed sub-agent call leaves only
+    that), a run of a run config whose tools could not be read, or a run
+    with no trace of a run config that can call one."""
+    if calls_no_tool(run):
+        return True
+    trace = _trace_of(run)
+    if trace is None or not reach.known:
+        return not reach.reaches
+    names = reach.names
+    for message in trace:
+        if not isinstance(message, Mapping):
+            continue
+        if message.get("role") == "tool" and (
+            isinstance(message.get(TOOL_DATA_KEY), str) or _usage_of(message)
+        ):
+            return False
+    return not any(name in names for name in _called(trace).values())
 
 
-def cost_measured(run: Mapping[str, Any]) -> bool:
-    """Is the run's `usage.cost` the cost of the whole request? Yes when it
-    calls no sub-agent, and when EVERY sub-agent tool message of its trace
-    has a `usage` key: Kiln then added that usage to the run's
-    (Kiln-AI/Kiln#2077, which names this key as the way to tell). One
-    message without it, and the run's cost leaves a sub-agent out.
+def cost_measured(run: Mapping[str, Any], reach: SubAgentReach) -> bool:
+    """Is the run's `usage.cost` the cost of the whole request? Yes when
+    EVERY tool message that answers a sub-agent call has a `usage` key: a
+    message with `kiln_task_tool_data`, and a message that answers a call
+    of a tool that `reach` names (a failed sub-agent call, or a code tool
+    that can call one). Kiln then added that usage to the run's
+    (Kiln-AI/Kiln#2077, which names this key as the way to tell). One such
+    message without it, and the run's cost may leave a sub-agent out: an
+    earlier Kiln drops that spend. Not measured either for a run of a run
+    config whose tools could not be read, or a run with no trace of a run
+    config that can call a sub-agent.
 
     This is the one test of the cost guard, per run. The tuner never adds
     a sub-agent's usage to a run's usage itself: on a Kiln with the fix
-    that would count it twice."""
-    return all(call.usage for call in sub_agent_calls(run) or [])
+    that would count it twice. A sub-agent call that ended the run (an
+    error that Kiln retries) fails the run, and a failed drive has no cost
+    here."""
+    if calls_no_tool(run):
+        return True
+    trace = _trace_of(run)
+    if trace is None or not reach.known:
+        return not reach.reaches
+    names = reach.names
+    called = _called(trace) if names else {}
+    for message in trace:
+        if not isinstance(message, Mapping) or message.get("role") != "tool":
+            continue
+        answers = isinstance(message.get(TOOL_DATA_KEY), str) or (
+            names and called.get(str(message.get("tool_call_id")), "") in names
+        )
+        if answers and _usage_of(message) is None:
+            return False
+    return True
 
 
 def not_measured_note(who: str, metrics: Sequence[str]) -> str:
@@ -419,7 +626,13 @@ class SubAgentUsage:
         if self.unread == self.calls:
             return (
                 f"{self.calls} sub-agent call(s) have no usage record: an eval"
-                " job saves no run for a sub-agent. `usage` leaves them out"
+                " job saves no run for a sub-agent, and a failed call may have"
+                " none. "
+                + (
+                    "Their tokens and cost are already in `usage`"
+                    if self.in_run_usage
+                    else "`usage` may leave them out"
+                )
             )
         text = f"sub_agent_usage is the usage of the {self.calls} sub-agent call(s)"
         if self.unread:
@@ -473,7 +686,11 @@ def _number(value: Any) -> float:
 
 
 async def read_sub_agent_usage(
-    call: Call, project_id: str, run: Mapping[str, Any], depth: int = MAX_USAGE_DEPTH
+    call: Call,
+    project_id: str,
+    run: Mapping[str, Any],
+    depth: int = MAX_USAGE_DEPTH,
+    reach: SubAgentReach = NO_REACH,
 ) -> SubAgentUsage:
     """What a task run shows of the sub-agents it called. The tokens and
     the cost of a call come from the tool message when Kiln wrote them
@@ -481,8 +698,11 @@ async def read_sub_agent_usage(
     the saved run only. Only the `usage` and the trace of a sub-agent's run
     are read. The latencies are summed: when the model calls two
     sub-agents in one turn, Kiln runs them at the same time, and the sum
-    is then above the wall-clock time."""
-    calls = sub_agent_calls(run) or []
+    is then above the wall-clock time. With `reach` (the run config's), a
+    failed call counts too, and `in_run_usage` is its `cost_measured`. A
+    saved sub-agent run is read with no reach: its own failed calls are
+    not seen."""
+    calls = sub_agent_calls(run, reach) or []
     if not calls:
         return SubAgentUsage()
     total = unread = len(calls)
@@ -516,7 +736,7 @@ async def read_sub_agent_usage(
         elif saved is not None:
             unread -= 1
             add(saved)
-            if not cost_measured(sub_run):
+            if not cost_measured(sub_run, NO_REACH):
                 # The saved run's usage leaves ITS sub-agents out.
                 nested = await read_sub_agent_usage(
                     call, project_id, sub_run, depth - 1
@@ -533,5 +753,5 @@ async def read_sub_agent_usage(
         cost=_number(summed.get("cost")),
         latency_ms=latency,
         usage=summed or None,
-        in_run_usage=cost_measured(run),
+        in_run_usage=cost_measured(run, reach),
     )

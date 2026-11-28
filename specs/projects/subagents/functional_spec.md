@@ -164,8 +164,8 @@ Two tests, per run (project overview, section 3):
 
 | Test | True when |
 |---|---|
-| `latency_measured(run)` | The run calls no sub-agent. |
-| `cost_measured(run)` | The run calls no sub-agent, or every sub-agent tool message of its trace has a `usage` key (Kiln-AI/Kiln#2077). |
+| `latency_measured(run, reach)` | The run calls no sub-agent: no call that answered or failed, and no call of a code tool that can call one. |
+| `cost_measured(run, reach)` | Every tool message that answers a sub-agent call (one that answered or failed, or a code tool's call that can reach one) has a `usage` key (Kiln-AI/Kiln#2077). |
 
 What follows from them:
 

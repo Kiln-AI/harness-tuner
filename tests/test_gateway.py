@@ -196,6 +196,13 @@ def _clean(value: Any) -> None:
 
 
 RESULTS = f"{BASE}/evals/e1/eval_config/ec1/run_config/424242100003/results"
+# The guard of a train result reads the run config's tools when a row may
+# have called one (`sub_agents.rc_reach`): these run configs attach none.
+PLAIN_RCS = {
+    ("GET", f"{BASE}/run_configs"): [
+        {"id": rc, "run_config_properties": {}} for rc in ("424242100003", "rc1")
+    ]
+}
 
 
 class TestReads:
@@ -1101,6 +1108,7 @@ class TestWrites:
                 "id": f"424242700{next(counter):03d}"
             },
             ("GET", f"{BASE}/evals/e9"): {"id": "e9", "current_config_id": "ec9"},
+            **PLAIN_RCS,
         }
         gateway, kiln = _gateway(tmp_path, routes, role="eval_build")
         _run(
@@ -1583,6 +1591,7 @@ class TestDocumentedShapes:
 
     def test_skips_and_failures_say_why(self, tmp_path):
         routes = {
+            **PLAIN_RCS,
             ("GET", f"{BASE}/evals/e1"): {"id": "e1", "current_config_id": "ec1"},
             ("GET", RESULTS): {
                 "results": [
@@ -2248,6 +2257,7 @@ class TestTraceFiles:
         return {
             ("GET", f"{BASE}/evals/e1"): {"id": "e1", "current_config_id": "ec1"},
             ("GET", RESULTS): {"results": rows},
+            **PLAIN_RCS,
         }
 
     def _rows(self) -> list[dict]:
@@ -2445,6 +2455,7 @@ class TestTheAnswerCap:
         routes = {
             ("GET", f"{BASE}/evals/e1"): {"id": "e1", "current_config_id": "ec1"},
             ("GET", RESULTS): {"results": rows},
+            **PLAIN_RCS,
         }
         gateway, _ = _gateway(tmp_path, routes)
         args = {"eval_id": "e1", "run_config_id": "424242100003"}
@@ -3091,6 +3102,7 @@ class TestSubAgents:
         routes = {
             ("GET", f"{BASE}/evals/e1"): {"id": "e1", "current_config_id": "ec1"},
             ("GET", results): {"results": [calls, plain]},
+            **PLAIN_RCS,
         }
         gateway, _ = _gateway(tmp_path, routes)
         out = _run(gateway, "get_train_results", eval_id="e1", run_config_id="rc1")
@@ -3101,6 +3113,41 @@ class TestSubAgents:
         assert "calls a sub-agent" in by_item["tr1"]["usage_note"]
         assert by_item["tr2"]["task_cost_usd"] == 0.01
         assert by_item["tr2"]["usage_note"] is None
+
+    @pytest.mark.parametrize("spent", [None, {"cost": 0.004}])
+    def test_a_failed_sub_agent_call_in_a_train_result_is_guarded(
+        self, tmp_path, spent
+    ):
+        """Kiln-AI/Kiln#2077 writes no `kiln_task_tool_data` on the error
+        message of a failed call. The gateway knows the call by the name of
+        the tool that the run config attaches. The latency never holds the
+        sub-agent's time. The cost stands only when the message has `usage`."""
+        results = f"{BASE}/evals/e1/eval_config/ec1/run_config/rc1/results"
+        row = _eval_run("tr1", "er1", "fine")
+        call = {"id": "c1", "function": {"name": "read_manifest", "arguments": "{}"}}
+        error = {"role": "tool", "tool_call_id": "c1", "content": "Error: failed."}
+        if spent is not None:
+            error["usage"] = spent
+        row["task_run_trace"] = json.dumps(
+            [{"role": "assistant", "tool_calls": [call]}, error]
+        )
+        attaches = {"tools_config": {"tools": [SUB_TOOL]}}
+        routes = {
+            ("GET", f"{BASE}/evals/e1"): {"id": "e1", "current_config_id": "ec1"},
+            ("GET", results): {"results": [row]},
+            ("GET", f"{BASE}/run_configs"): [
+                {"id": "rc1", "run_config_properties": attaches}
+            ],
+            **_attached_sub_agent(),
+        }
+        gateway, _ = _gateway(tmp_path, routes)
+        out = _run(gateway, "get_train_results", eval_id="e1", run_config_id="rc1")
+        (shown,) = out["rows"]
+        assert shown["latency_ms"] is None
+        if spent is None:
+            assert shown["task_cost_usd"] is None
+        else:
+            assert shown["task_cost_usd"] == 0.01
 
     def test_a_train_result_that_holds_the_sub_agents_usage_shows_its_cost(
         self, tmp_path
@@ -3116,6 +3163,7 @@ class TestSubAgents:
         routes = {
             ("GET", f"{BASE}/evals/e1"): {"id": "e1", "current_config_id": "ec1"},
             ("GET", results): {"results": [row]},
+            **PLAIN_RCS,
         }
         gateway, _ = _gateway(tmp_path, routes)
         out = _run(gateway, "get_train_results", eval_id="e1", run_config_id="rc1")

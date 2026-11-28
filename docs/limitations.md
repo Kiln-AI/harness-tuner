@@ -240,8 +240,10 @@ it (Kiln-AI/Kiln#2077, not merged when this was written). The loop tests
 each run for that, and it never adds the numbers itself. On a Kiln that
 does not, the cost is not measured either: the run config cannot win under
 `--objective cost`, and the spend of the run, the budget and a spending cap
-leave the sub-agent's calls out. A sub-agent that a code tool calls is not
-seen at all. Each experiment's record, and the report's `## Sub-agents (code-computed)`
+leave the sub-agent's calls out. A failed sub-agent call, and a code tool
+whose allowlist holds a sub-agent, count as sub-agent calls for both
+numbers. A failed call that spent nothing withholds the cost too: code
+cannot tell it from an earlier Kiln. Each experiment's record, and the report's `## Sub-agents (code-computed)`
 section, say what was measured.
 
 **The input transform lever is for single-turn tasks, and its check reads

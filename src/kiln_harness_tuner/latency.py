@@ -748,14 +748,16 @@ async def timed_drives(
     the task run the job drove. The job's errors carry the provider's
     text, so no diagnosis job follows.
 
-    A run config with a drive that calls a sub-agent has NO latency in
-    the result, on any item (`unmeasured_latency`): the latency of a run
-    leaves the sub-agent's time out. Each of its items has the reason in
+    A run config with a drive that may have called a sub-agent has NO
+    latency in the result, on any item (`unmeasured_latency`): the latency
+    of a run leaves the sub-agent's time out. A call that failed, and a
+    call of a code tool that can call a sub-agent, count
+    (`sub_agents.latency_measured`). Each of its items has the reason in
     `failures`. It has no cost either (`unmeasured_cost`) when the run of
-    one such drive does not hold the sub-agent's usage
+    one such drive does not hold the usage of each such call
     (`sub_agents.cost_measured`). One drive is enough: the other items
     would be the requests that call no sub-agent, and so a biased sample.
-    A drive with no trace, of a run config that attaches a sub-agent, is
+    A drive with no trace, of a run config that can call a sub-agent, is
     withheld too: it cannot show that it called none. The withheld values
     are kept as lower bounds (`lower_latencies`, `lower_costs`), for the
     reference side of a comparison only. The usage of the sub-agents'
@@ -782,13 +784,20 @@ async def timed_drives(
         LATENCY_NOT_MEASURED as NOT_MEASURED,
     )
     from kiln_harness_tuner.sub_agents import (
+        cost_measured,
+        latency_measured,
+        read_sub_agent_reach,
         read_sub_agent_usage,
-        sub_agent_calls,
-        sub_agent_tool_ids,
     )
 
     arms = list(arms)
     props = {rc: await rc_props(ctx, rc) for rc in arms}
+    # rc -> the tools by which its drives can call a sub-agent: a
+    # `kiln_task::` tool, or a code tool whose allowlist reaches one.
+    reach = {
+        rc: await read_sub_agent_reach(ctx.kiln.call, ctx.target.project_id, props[rc])
+        for rc in arms
+    }
     driver = driver_for(ctx)
     via_jobs = await driver.needed(props.values(), inputs)
     latencies: dict[str, dict[str, float]] = {rc: {} for rc in arms}
@@ -806,24 +815,25 @@ async def timed_drives(
     held: dict[str, dict[str, float]] = {rc: {} for rc in arms}
 
     async def partial(rc: str, run: dict[str, Any]) -> bool:
-        """Does the drive call a sub-agent? Its latency is then not the
-        request's. Its cost is not either, unless the run holds the
-        sub-agent's usage. A drive with no trace, of a run config that
-        attaches a sub-agent, may have called one: neither is measured.
-        What the drive shows of the sub-agents' usage is kept for
-        information."""
-        info = await read_sub_agent_usage(ctx.kiln.call, ctx.target.project_id, run)
-        if not info.calls:
-            if sub_agent_calls(run) is None and sub_agent_tool_ids(props[rc]):
-                no_latency.add(rc)
-                no_cost.add(rc)
-                return True
-            return False
-        sub_agents.setdefault(rc, []).append(info)
-        no_latency.add(rc)
-        if not info.in_run_usage:
+        """May the drive have called a sub-agent? Its latency is then not
+        the request's (`sub_agents.latency_measured`). Its cost is not
+        either, unless the run holds the usage of each such call
+        (`sub_agents.cost_measured`). A failed call, and a call through a
+        code tool, count. A drive with no trace, of a run config that can
+        call a sub-agent, may have called one: neither is measured. What
+        the drive shows of the sub-agents' usage is kept for information."""
+        timed = latency_measured(run, reach[rc])
+        costed = cost_measured(run, reach[rc])
+        info = await read_sub_agent_usage(
+            ctx.kiln.call, ctx.target.project_id, run, reach=reach[rc]
+        )
+        if info.calls:
+            sub_agents.setdefault(rc, []).append(info)
+        if not timed:
+            no_latency.add(rc)
+        if not costed:
             no_cost.add(rc)
-        return True
+        return not timed
 
     def stop_on_quota(
         rc: str, inp: Any, text: str, cause: Exception | None = None
@@ -890,7 +900,7 @@ async def timed_drives(
         run config is in `no_cost`."""
         value = latency_of_task_run(run)
         outputs[rc][inp.id] = run_output(run)
-        evidence[rc][inp.id] = lever_evidence(run)
+        evidence[rc][inp.id] = lever_evidence(run, reach[rc])
         if run_cost(run) > 0:
             costs[rc][inp.id] = run_cost(run)
         if partial:

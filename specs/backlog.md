@@ -647,8 +647,8 @@ edit saves a few tokens, but it breaks the cache and can cost 10x more.
 - Source: [subagents](projects/subagents/project_overview.md), section 3; Kiln-AI/Kiln#2077
 
 Kiln adds a sub-agent's cost to the calling run (Kiln#2077), not its time: a run has no wall-clock
-time. So a candidate that calls a sub-agent cannot win on speed. Also open: a sub-agent that a
-code tool calls adds no usage, and an eval job saves no run of the sub-agent.
+time. So a candidate that calls a sub-agent cannot win on speed. Also open: an eval job saves no
+run of the sub-agent, and a failed call that spent nothing has no `usage`, so its cost is withheld.
 
 ### Tune a sub-agent on its own evals
 

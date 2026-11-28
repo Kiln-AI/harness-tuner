@@ -2676,9 +2676,10 @@ change, a run's `usage` holds the tokens and the cost of each sub-agent
 call, in an eval job too, and each sub-agent tool message of the trace
 (the message with `kiln_task_tool_data`) has a `usage` key. That key is
 how a reader tells the two cases, by the Kiln change's own statement. So
-the cost of a run that calls a sub-agent is measured when EVERY such tool
-message of its trace has the key (`sub_agents.cost_measured`), and not
-measured otherwise. The test is per run, with no version check, and the
+the cost of a run that calls a sub-agent is measured when EVERY tool
+message that answers such a call has the key (`sub_agents.cost_measured`;
+a failed call and a code tool's call count, below), and not measured
+otherwise. The test is per run, with no version check, and the
 cost half of this section depends on Kiln-AI/Kiln#2077 as written.
 
 **The guard.** A candidate must not win on a number that leaves its
@@ -2708,8 +2709,10 @@ sub-agent out. A metric that is not measured is withheld, in code:
   for. A parent whose values are withheld only ends the check against the
   parent.
 - **The analysis table.** The passive latency of stored eval runs is left
-  off the rows when a run of the candidate calls a sub-agent, and the
-  passive cost when one does not hold the sub-agent's usage (`Analyzer`).
+  off the rows when a run of the candidate may have called a sub-agent,
+  and the passive cost when one does not hold the usage of each such call
+  (`Analyzer`). The run config is the one that the eval run names
+  (`task_run_config_id`).
   The baseline's runs give a lower bound, as above.
 - **The agents.** A train result row whose run calls a sub-agent has no
   latency, no cost unless the run holds the sub-agent's usage, and a
@@ -2740,10 +2743,23 @@ that does not write the sub-agent's usage in the run, the spend of a run
 with sub-agents is above what the ledger shows, and a spending cap does
 not count the difference.
 
-**Not seen.** A sub-agent that a code tool calls leaves no sub-agent tool
-message in the trace, and a failed sub-agent call adds no usage
-(Kiln-AI/Kiln#2077 covers neither). The first is invisible to the guard.
-The second has no `usage` key, so the cost of that run is not measured.
+**A failed call, and a call through a code tool.** Neither leaves a tool
+message with `kiln_task_tool_data`. A failed call leaves an error message;
+a code tool's code that calls a sub-agent leaves the code tool's message.
+With Kiln-AI/Kiln#2077, each of these has a `usage` key when the
+sub-agent spent, and the run's `usage` holds that spend. On an earlier
+Kiln neither has the key, and the spend is not in the run. So the guard
+reads the run config's tools first (`sub_agents.read_sub_agent_reach`):
+the name of each attached `kiln_task::` tool, and the name of each
+attached code tool whose allowlist reaches one. A run that calls one of
+these names, or that has a tool message with a `usage` key, has no
+latency. Its cost is measured only when each tool message that answers
+such a call has a `usage` key. A failed call that spent nothing has no
+key either, so its cost is withheld too: code cannot tell it from an
+earlier Kiln. A tool that cannot be read withholds both. A run whose trace
+shows no tool call needs no read. A sub-agent error that ends the run
+(an error that Kiln retries) fails the run, and a failed drive has no
+number.
 
 ### 19.5 The lever check
 
@@ -2751,12 +2767,14 @@ The evidence of each drive holds the calls of each sub-agent tool in its
 trace (`levers.lever_evidence`). For a `kiln_task::` tool that the
 candidate attaches and its parent does not, `lever_verdict` gives:
 applied, with "called in N of M drives" on the measured line and a
-`lever_applied` event, when a drive calls it; not applied when
+`lever_applied` event, when a drive calls it (a failed call counts: the
+model delegated); not applied when
 `MIN_SUB_AGENT_DRIVES` (3) or more drives have a trace and none calls it;
 unverified below that. Not applied ends the arm `dead_end` before it is
 judged, as for a thinking level. The proof of a call is the tool message
 of the parent's trace, not a saved run of the sub-agent: a drive through
-an eval job saves none.
+an eval job saves none. A failed call is known by the tool name that the
+model called (section 19.4).
 
 ### 19.6 The end of a run
 

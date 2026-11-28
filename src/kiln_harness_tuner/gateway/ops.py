@@ -72,14 +72,19 @@ from kiln_harness_tuner.restrictions import (
 from kiln_harness_tuner.sub_agents import (
     CREATED_FILE,
     KILN_TASK_TOOL_PREFIX,
+    NO_REACH,
     SUB_AGENT_RUN_CONFIG_KIND,
     SUB_AGENT_TASK_KIND,
     SUB_AGENT_TOOL_KIND,
     SubAgent,
+    SubAgentReach,
+    calls_no_tool,
     cost_measured,
     latency_measured,
     prompt_reads_runs,
+    rc_reach,
     read_sub_agent,
+    read_sub_agent_reach,
     read_sub_agent_tree,
     read_sub_agent_usage,
     tool_ids_of,
@@ -659,6 +664,7 @@ class Gateway:
         train = self.s.train_items(req.eval_id)
         wanted = set(req.item_ids) if req.item_ids else None
         writer = self._writer()
+        reach: SubAgentReach | None = None  # read once, when a row needs it
         rows: list[m.TrainResultRow] = []
         dropped = 0
         for raw in (
@@ -673,7 +679,15 @@ class Gateway:
                 continue
             if wanted is not None and item not in wanted:
                 continue
-            rows.append(self._result_row(req, str(config_id), item, row, writer))
+            if reach is None and not calls_no_tool(row):
+                reach = await rc_reach(
+                    self.call, self.s.project_id, self.s.task_id, req.run_config_id
+                )
+            rows.append(
+                self._result_row(
+                    req, str(config_id), item, row, writer, reach or NO_REACH
+                )
+            )
         stats_path = None
         if writer is not None and rows:
             stats_path = str(writer.write_stats(req.run_config_id)[1])
@@ -699,13 +713,14 @@ class Gateway:
         item: str,
         row: dict[str, Any],
         writer: TraceWriter | None,
+        reach: SubAgentReach,
     ) -> m.TrainResultRow:
         usage = (
             row.get("task_run_usage")
             if isinstance(row.get("task_run_usage"), dict)
             else {}
         )
-        timed, costed = latency_measured(row), cost_measured(row)
+        timed, costed = latency_measured(row, reach), cost_measured(row, reach)
         raw_scores = row.get("scores") if isinstance(row.get("scores"), dict) else {}
         scores = {
             str(k): (float(v) if isinstance(v, (int, float)) else None)
@@ -1665,7 +1680,7 @@ class Gateway:
         inp = inputs[req.item_id]
         driver = self._driver()
         if await driver.needed([props], [inp]):
-            return await self._run_task_by_job(req, driver)
+            return await self._run_task_by_job(req, driver, props)
         body: dict[str, Any] = {
             "run_config_properties": props,
             "task_run_config_id": req.run_config_id,
@@ -1679,14 +1694,24 @@ class Gateway:
         run = run if isinstance(run, dict) else {}
         if run.get("id"):
             self.s.record(str(run["id"]), "task_run", "train", req.item_id)
-        return await self._driven_view(run, req.item_id)
+        return await self._driven_view(run, req.item_id, props)
 
-    async def _driven_view(self, run: dict[str, Any], item_id: str) -> m.TaskRunView:
+    async def _driven_view(
+        self, run: dict[str, Any], item_id: str, props: dict[str, Any]
+    ) -> m.TaskRunView:
         """The view of a run this operation drove, with what its trace
-        shows of sub-agents: the calls, and the usage of the sub-agents'
-        own runs beside the run's `usage`, never added to it. Only the
-        `usage` and the trace of a sub-agent's run are read."""
-        info = await read_sub_agent_usage(self.call, self.s.project_id, run)
+        shows of sub-agents: the calls (a failed call included), and the
+        usage of the sub-agents' own runs beside the run's `usage`, never
+        added to it. Only the `usage` and the trace of a sub-agent's run
+        are read."""
+        reach = (
+            NO_REACH
+            if calls_no_tool(run)
+            else await read_sub_agent_reach(self.call, self.s.project_id, props)
+        )
+        info = await read_sub_agent_usage(
+            self.call, self.s.project_id, run, reach=reach
+        )
         view = self._run_view(run, item_id)
         if isinstance(run.get("trace"), list):
             view.sub_agent_calls = info.calls
@@ -1695,7 +1720,7 @@ class Gateway:
         return view
 
     async def _run_task_by_job(
-        self, req: m.RunTaskRequest, driver: EvalJobDriver
+        self, req: m.RunTaskRequest, driver: EvalJobDriver, props: dict[str, Any]
     ) -> m.TaskRunView:
         eval_id = self._train_eval_of(req.item_id)
         if eval_id is None:
@@ -1706,7 +1731,7 @@ class Gateway:
         run = outcome.run
         if run.get("id"):
             self.s.record(str(run["id"]), "task_run", "train", req.item_id)
-        return await self._driven_view(run, req.item_id)
+        return await self._driven_view(run, req.item_id, props)
 
     async def create_sub_agent(self, req: m.SubAgentCreate) -> m.SubAgentCreated:
         """A new sub-agent of the subject task: a new single-turn task in

@@ -208,8 +208,20 @@ change it.
 - **Latency is not changed.** `usage.total_llm_latency_ms` stays the time
   of the run's own model calls. Kiln stores no wall-clock time of a run,
   and tool calls run in parallel.
-- Not covered: a sub-agent that a code tool calls adds no usage to the
-  run, and a failed sub-agent call adds none.
+- Re-read at head 9c9314f28 (2026-11-29). Two more tool messages carry a
+  `usage` key, with no `kiln_task_tool_data`: the error message of a
+  failed sub-agent call, when the sub-agent spent before it failed
+  (`KilnRunError.usage_before_failure`), and the message of a code tool
+  whose code called a sub-agent (`NestedToolServer.usage`, also when the
+  code fails or times out). The run's `usage` holds both. A sub-agent
+  error that ends the run (`is_run_ending_tool_error`) fails the run, and
+  its spend is on no record. A failed or stopped run keeps the usage of
+  each call in its partial trace.
+- Before #2077, and in its first version, a failed call already gave an
+  error message with no `kiln_task_tool_data` and no `usage`. The first
+  guard of this project did not see it: such a run had a latency and a
+  cost, both without the sub-agent. A code tool that calls a sub-agent was
+  not seen either.
 
 ### How the tuner knows which case it is in
 
@@ -218,25 +230,40 @@ signal that the Kiln change defines, and an arithmetic check on a drive.
 The Kiln change defines a signal in the data, so the first is taken, as a
 test **per run**, for **cost only**:
 
-- `sub_agents.cost_measured(run)`: true when the run calls no sub-agent,
-  and when every sub-agent tool message of its trace has a `usage` key.
-  One message without the key, and the cost of that run is not measured.
-- `sub_agents.latency_measured(run)`: true only when the run calls no
-  sub-agent. No signal changes this.
+- `sub_agents.read_sub_agent_reach(props)`: the tools by which a run of
+  the run config can call a sub-agent, by the name the model calls. Each
+  attached `kiln_task::` tool, and each attached code tool whose allowlist
+  reaches one. A tool that cannot be read makes the reach unknown.
+- `sub_agents.cost_measured(run, reach)`: true when every tool message
+  that answers a sub-agent call has a `usage` key: a message with
+  `kiln_task_tool_data`, and a message that answers a call of a name in
+  the reach (a failed call, a code tool). One such message without the
+  key, and the cost of that run is not measured.
+- `sub_agents.latency_measured(run, reach)`: true only when the run calls
+  no name in the reach, and no tool message has `kiln_task_tool_data` or
+  `usage`. No signal changes this.
+- Both are true for a run whose trace shows no tool call, and false for a
+  run with no trace, or with an unknown reach, of a run config that can
+  call a sub-agent.
 
 The per-run test fits the design for four reasons. It needs no version
 check. It works for a stored eval run and for a drive, because both carry
 the trace. It is right for a project that holds runs from before and
 after a Kiln upgrade. And it fails closed: a run with no key, a failed
-sub-agent call, or a changed key name gives "not measured", never a cost
-that leaves the sub-agent out. The arithmetic check is not used.
+sub-agent call with no key, or a changed key name gives "not measured",
+never a cost that leaves the sub-agent out. The cost of a failed call that
+spent nothing is withheld too, because code cannot tell it from an earlier
+Kiln. A code tool that can call a sub-agent withholds the cost of a run
+whose code did not call it, for the same reason. The arithmetic check is
+not used.
 
 ### The guard
 
 A metric that is not measured is withheld, in code:
 
-- A run config with a timing drive that calls a sub-agent has no latency
-  from the timing drives, on any item. It has no cost either when the run
+- A run config with a timing drive that may have called a sub-agent (a
+  call that answered or failed, or a call of a code tool that can call
+  one) has no latency from the timing drives, on any item. It has no cost either when the run
   of one such drive does not hold the sub-agent's usage. A drive with no
   trace, of a run config that attaches a sub-agent, is withheld too. The
   measurement engine, the gate's paired pass and the baseline timing all

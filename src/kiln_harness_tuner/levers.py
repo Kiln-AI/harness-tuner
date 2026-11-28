@@ -32,7 +32,8 @@ nothing (`lever_verdict`):
   a task with no output schema, where Kiln does not use the mode;
 - **sub-agent**, a `kiln_task::` tool the run config attaches and its
   parent does not: the tool messages of each drive's trace name the
-  sub-agent tool that answered (`sub_agents.calls_by_tool`). The lever is
+  sub-agent tool that answered, or the call that failed
+  (`sub_agents.calls_by_tool`). The lever is
   applied when at least one drive calls a new sub-agent tool, and the
   verdict then says in how many drives. It is not applied when
   `MIN_SUB_AGENT_DRIVES` or more drives have a trace and none calls one:
@@ -60,7 +61,12 @@ from kiln_harness_tuner.output_modes import (
     mode_of,
     mode_signal,
 )
-from kiln_harness_tuner.sub_agents import calls_by_tool, sub_agent_tool_ids
+from kiln_harness_tuner.sub_agents import (
+    NO_REACH,
+    SubAgentReach,
+    calls_by_tool,
+    sub_agent_tool_ids,
+)
 
 NO_THINKING = frozenset({None, "", "none", "off", "disabled"})
 _REASONING_TOKEN_KEYS = ("reasoning_tokens", "thinking_tokens")
@@ -85,13 +91,16 @@ def _first(mapping: Any, keys: Sequence[str]) -> Any:
     return next((mapping[k] for k in keys if mapping.get(k)), None)
 
 
-def lever_evidence(run: Mapping[str, Any]) -> dict[str, Any]:
+def lever_evidence(
+    run: Mapping[str, Any], reach: SubAgentReach = NO_REACH
+) -> dict[str, Any]:
     """What one task run shows about the levers: `reasoning` (any reasoning
     content or reasoning tokens), the `model` / `provider` that served
     it (None when the run does not record them), what it records about
     the output mode (`output_modes.mode_evidence`), and `sub_agent_calls`
-    (tool id -> the calls of that sub-agent tool; None when the run has no
-    trace)."""
+    (tool id -> the calls of that sub-agent tool, a failed call included
+    when `reach`, the run config's, names the tool; None when the run has
+    no trace)."""
     trace = [m for m in (run.get("trace") or []) if isinstance(m, Mapping)]
     reasoning = any(
         m.get("role") == "assistant" and (m.get("reasoning_content") or "")
@@ -134,7 +143,7 @@ def lever_evidence(run: Mapping[str, Any]) -> dict[str, Any]:
         "provider": provider,
         "output_tokens": float(tokens) if isinstance(tokens, (int, float)) else None,
         **mode_evidence(run),
-        "sub_agent_calls": calls_by_tool(run),
+        "sub_agent_calls": calls_by_tool(run, reach),
     }
 
 

@@ -41,8 +41,9 @@ One module with no import of the gateway or the orchestrator. Both use it.
 | `sub_agent_tool_ids(props)` | The `kiln_task::` ids that run-config properties attach. |
 | `read_sub_agent(call, project_id, tool_id)` | The tool server's saved record (`…/tool_servers/<id>/config`), the task and its run configs. Returns `SubAgent`, or None for another kind of server. Never reads runs or evals. |
 | `SubAgent.pair`, `.prompt_reads_runs` | The (provider, model) of the pinned run config. Whether its prompt is a generator that reads stored runs. |
-| `sub_agent_calls(run)`, `calls_by_tool(run)` | The calls in a trace, from the tool messages' `kiln_task_tool_data`. None when the run has no trace. |
-| `latency_measured(run)`, `cost_measured(run)` | The two tests of the guard, for a run or a stored eval-run row. Cost: every sub-agent tool message has a `usage` key. Latency: the run calls no sub-agent. |
+| `read_sub_agent_reach(call, project_id, props)`, `rc_reach(…, rc_id)` | The tools by which a run of the run config can call a sub-agent, by the name the model calls: the attached `kiln_task::` tools, and the attached code tools whose allowlist reaches one. `SubAgentReach(direct, via_code, known)`; `known` is False when a tool cannot be read. |
+| `sub_agent_calls(run, reach)`, `calls_by_tool(run, reach)` | The calls in a trace, from the tool messages' `kiln_task_tool_data`, and the failed calls of the tools that `reach` names. None when the run has no trace. |
+| `latency_measured(run, reach)`, `cost_measured(run, reach)` | The two tests of the guard, for a run or a stored eval-run row. Cost: every tool message that answers a sub-agent call, or a call of a name in the reach, has a `usage` key. Latency: the run calls no name in the reach, and no tool message has `kiln_task_tool_data` or `usage`. Both true for a run that calls no tool. |
 | `read_sub_agent_usage(call, project_id, run)` | The usage of the sub-agent calls of one task run, as a `SubAgentUsage` (calls, unread, cost, latency, usage, in_run_usage): from the tool message, else from the saved run. For information: it is never added to a run's usage. |
 | `usage_line(infos, drives)`, `not_measured_note(who, metrics)`, `LATENCY_NOT_MEASURED`, `COST_NOT_MEASURED` | The lines for a record. |
 | `created_sub_agents(run_dir)` | The sub-agents in the run's registry, as `CreatedSubAgent`. |
@@ -131,8 +132,9 @@ change.
 - `stop_rules._not_better`: when the objective's metric is in
   `Evidence.unmeasured`, the rule stops the candidate with that reason.
 - `analysis.py`: the passive `latency` of a comparison is None when a run
-  of either side fails `latency_measured`, and the passive `cost` when one
-  fails `cost_measured`.
+  of the candidate fails `latency_measured`, and the passive `cost` when
+  one fails `cost_measured`, each with the reach of the run config that
+  the eval run names (`Analyzer._reach_of`).
 - `levers.py`: `lever_evidence` adds `sub_agent_calls`. `lever_verdict`
   adds the sub-agent rule after the model rule. `MIN_SUB_AGENT_DRIVES` is
   3.
@@ -181,5 +183,7 @@ change.
 - With a sub-agent in the baseline, a candidate that keeps one cannot be
   compared with it on speed. A candidate that drops it is compared with
   the baseline's lower bound.
-- A sub-agent that a code tool calls leaves no tool message of its own,
-  so the guard does not see it.
+- A code tool whose allowlist holds a sub-agent withholds the latency of
+  every run that calls it, and the cost of each such run whose code tool
+  message has no `usage`, also when the code did not call the sub-agent.
+  Kiln writes no mark of "called no sub-agent".
