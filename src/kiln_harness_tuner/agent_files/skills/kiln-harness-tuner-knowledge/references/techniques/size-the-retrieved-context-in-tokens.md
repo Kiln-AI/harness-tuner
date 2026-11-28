@@ -1,7 +1,7 @@
 ---
 title: Size the retrieved context in tokens
 description: Set how much text one search returns as a token count - chunk size times top_k, or the reranker's top_n - against the model's context and the task, not as a number of documents.
-reviewed: 2026-11-25
+reviewed: 2026-11-29
 status: active
 levers:
   - rag
@@ -20,6 +20,10 @@ cost: low
   - the search returns too little: the fact the answer needs is in the
     chunk after the last one returned.
 - A new RAG config is planned, and its `similarity_top_k` must be set.
+- The smell [tool results flood the context](../smells/tool-results-flood-the-context.md)
+  names a RAG search tool. For a search tool, a smaller `similarity_top_k`
+  or `top_n` on a new config is cheaper than a wrapper: no code, and no
+  new index.
 
 ## When not to use
 

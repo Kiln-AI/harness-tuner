@@ -1,7 +1,7 @@
 ---
 title: Test that RAG helps first
 description: Before any tuning of the chunker or the search type, build one plain RAG config from the parts that exist and measure whether a search tool helps at all.
-reviewed: 2026-11-25
+reviewed: 2026-11-29
 status: active
 levers:
   - rag
@@ -22,6 +22,12 @@ cost: medium
 
 ## When not to use
 
+- **A RAG config over these documents is already attached, and the agent
+  never calls it.** The smell
+  [unnecessary tools](../smells/unnecessary-tools.md) suggests to drop it.
+  When the failed answers need the facts that its documents hold, try a
+  prompt line on when to search, or a new config with a clearer
+  `tool_description`, before you drop it.
 - **A RAG config over these documents is already attached.** RAG already
   helps or does not: read its traces, then
   [tune the search type and the chunker](tune-the-search-type-and-the-chunker.md)
