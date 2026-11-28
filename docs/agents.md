@@ -165,8 +165,9 @@ what the measurement engine needs to price and stop a candidate, and
 the fix check (`predictions.py`).
 It also gets `train_detectability` — per active (eval,
 score), the baseline's train items with room to improve and the fewest wins
-a significant result needs — and, with `--noise-check`, `train_noise`. Both
-are train-only ([architecture.md](architecture.md) sections 5.1 and 5.2).
+a significant result needs — and, with `--noise-check`, `train_noise`, and
+`train_repeats`, the rows of this run's `repeat` items. All are train-only
+([architecture.md](architecture.md) sections 5.1, 5.2 and 5.3).
 `label_spreads` are, on a classifier task, the labels that the present
 baseline gave on the train items beside the labels that the items expect,
 one row for each label field, with a `collapsed` flag

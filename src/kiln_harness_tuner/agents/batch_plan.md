@@ -147,6 +147,14 @@ config scores differently between two runs on a sample of train items. Read
 both before you predict an effect; the planner skill's Detectability section
 says how.
 
+**A repeat measurement.** A `repeat` item measures an existing run config
+again on train items it has stored rows for (code uses a clone, so each item
+is driven and judged again). Plan one on the arm and one on the baseline,
+same evals and same `max_items`, when a decision rests on a small train
+difference of 3 or more paired items. The rows reach your next call in
+`train_repeats`. A repeat is evidence about noise, never an arm. A
+`remeasure` is not a repeat: it fills only items with no stored row.
+
 **The spread of labels, on a classifier task.** `label_spreads` gives, for
 each label field of the task output, the labels that the baseline gave on
 the train items beside the labels that the items expect. A row with
