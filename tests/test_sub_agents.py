@@ -473,6 +473,12 @@ async def test_a_paired_pass_with_a_sub_agent_side_gives_no_verdict(tmp_path):
         assert comparison.n_items == 0 and comparison.incomplete
         assert not comparison.clearly_faster
         assert set(comparison.dropped_items.values()) == {LATENCY_NOT_MEASURED}
+    # Promotion on a tie needs a complete comparison: a "Keep it." arm that
+    # calls a sub-agent is refused there, never treated as "not worse".
+    from kiln_harness_tuner import tie
+
+    (reason,) = tie.metric_reasons("latency", paired.latency["rc_cand"])
+    assert reason.startswith("latency: the paired comparison is incomplete")
 
 
 async def test_with_the_kiln_fix_the_cost_is_read_as_kiln_gives_it(tmp_path):
@@ -1472,18 +1478,76 @@ async def test_with_the_kiln_fix_a_sub_agent_arm_is_compared_on_cost(tmp_path):
     assert "latency not measured, cost includes the sub-agent" in record
 
 
-async def test_with_the_kiln_fix_a_sub_agent_arm_still_cannot_win_on_speed(tmp_path):
+async def test_under_speed_a_sub_agent_arm_ends_before_any_spend(tmp_path):
+    """The joined "not measured" rule (`unmeasured`): the latency of a run
+    never holds a sub-agent's time, so under speed an arm that adds one
+    cannot win. It ends as a RAG arm does: a dead end, before a drive."""
     ctx = _sub_agent_arm(tmp_path, called=True)
     ctx.objective = "speed"
     _fixed_kiln_drives(ctx)
     outcome = await execute_plan_item(ctx, fix_item(), BASELINE, ["rc_base"], 1)
 
-    assert outcome.status == "not_landed", outcome
+    assert outcome.status == "dead_end", outcome
+    record = ctx.kiln.memories[outcome.experiment_memory_id]
     assert (
-        "latency not measured: the drives of the candidate call a sub-agent"
-        in outcome.speed_verdict
+        "latency not measured: the latency of a run leaves out" in (record["overview"])
     )
+    (event,) = [f for k, f in ctx.log.events if k == "not_measured"]
+    assert event["lever"] == "sub_agent"
+    assert "cannot win on speed" in event["line"]
+    assert ctx.kiln.run_posts == []  # no timing drive
     assert ctx.dispatch.calls_to("analyze_experiment_results") == []
+
+
+async def test_a_rag_arm_under_quality_has_no_cost_or_latency_on_its_rows(
+    monkeypatch,
+):
+    """The joined rule under quality: an arm that adds a RAG tool is
+    measured, and its rows carry no cost and no latency, as for a
+    sub-agent. The record says why, in the same words."""
+    from kiln_harness_tuner import items as items_mod
+    from kiln_harness_tuner.levers import LeverVerdict
+
+    async def change(*_args):
+        return items_mod.RagChange("rag: new tool", frozenset({"search"}))
+
+    async def applied(*_args):
+        return LeverVerdict("applied", "called")
+
+    monkeypatch.setattr(items_mod, "_check_rag", change)
+    monkeypatch.setattr(items_mod, "_rag_applied", applied)
+    ctx = make_ctx()
+    ctx.kiln.run_configs = [
+        _attaches("rc_base", BASE_PROMPT),
+        _attaches("rc_new", BASE_PROMPT + " Search first."),
+    ]
+    seed_measurement(ctx.kiln)
+    for rows in (*ctx.kiln.results.values(), *ctx.kiln.pending.values()):
+        for row in rows:
+            row["task_run_usage"] = {"cost": 0.01, "total_llm_latency_ms": 300}
+    ctx.dispatch.queue("create_experiment_rc", _built("rc_new"))
+    ctx.dispatch.queue("generality_review", _review())
+    ctx.dispatch.queue("analyze_experiment_results", ok(make_result()))
+    await execute_plan_item(ctx, fix_item(), BASELINE, ["rc_base"], 1)
+
+    (analysis,) = ctx.dispatch.calls_to("analyze_experiment_results")
+    assert all(r.cost is None and r.latency is None for r in analysis.bundle.per_eval)
+    (note,) = analysis.measurement_notes
+    assert note.startswith("cost and latency not measured: Kiln does not count")
+
+
+def test_the_two_levers_share_one_rule_and_one_wording():
+    from kiln_harness_tuner import rag_lever, unmeasured
+
+    assert unmeasured.ends_arm("speed", [unmeasured.SUB_AGENT]) is unmeasured.SUB_AGENT
+    assert unmeasured.ends_arm("cost", [unmeasured.SUB_AGENT]) is None
+    assert unmeasured.ends_arm("quality", [unmeasured.RAG]) is None
+    for objective in ("speed", "cost"):
+        assert unmeasured.ends_arm(objective, [unmeasured.RAG]) is unmeasured.RAG
+    assert rag_lever.NOT_MEASURED == unmeasured.RAG.end_reason
+    for lever in (unmeasured.RAG, unmeasured.SUB_AGENT):
+        assert " not measured: " in lever.line
+        assert lever.end_reason.startswith(lever.line + ", so an arm that adds")
 
 
 async def test_a_sub_agent_no_drive_calls_ends_the_arm_before_it_is_judged(tmp_path):

@@ -103,8 +103,9 @@ attachments in agreement.
 
 **Sub-agents and the cost of a request.** `measurement_notes` in your
 input is set when a run config of the comparison calls or attaches a
-sub-agent (a `kiln_task::` tool). Each note names what is **not
-measured**, and why. The latency of a request that calls a sub-agent is
+sub-agent (a `kiln_task::` tool), and when the arm adds or replaces a RAG
+tool: Kiln counts no search in a run's usage. Each note names what is
+**not measured**, and why. The latency of a request that calls a sub-agent is
 never measured: the latency of a run is the time of its own model calls.
 Its cost is measured only when the Kiln server writes the sub-agent's
 usage in the run. Code leaves an unmeasured `latency` or `cost` empty on

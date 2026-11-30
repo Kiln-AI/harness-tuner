@@ -60,6 +60,7 @@ from typing import Any
 
 from kiln_harness_tuner.kiln import KilnAPIError, KilnError
 from kiln_harness_tuner.restrictions import CODE_TOOL_PREFIX as CODE_TOOL
+from kiln_harness_tuner.restrictions import ToolLock
 
 Call = Callable[..., Awaitable[Any]]
 
@@ -239,6 +240,78 @@ async def read_sub_agent_tree(
             for key, value in below.items():
                 found.setdefault(key, value)
     return found
+
+
+# ---- the owner's tool lock ----
+
+
+async def sub_agent_props_lock_refusal(
+    call: Call, project_id: str, lock: ToolLock, props: Any
+) -> str | None:
+    """Why a sub-agent with these run-config properties breaks the owner's
+    tool lock (`restrictions.ToolLock`), or None: it attaches a locked tool,
+    or a code tool whose allowlist names one. The subject model could then
+    call the locked tool through the sub-agent, as through a wrapper. A code
+    tool that cannot be read is refused: the lock is never skipped."""
+    if not lock or lock.broken is not None:
+        return None  # `ToolLock.dropped` refuses a broken lock first
+    tools = tool_ids_of(props)
+    called = [tool for tool in lock.locked if tool in tools]
+    if called:
+        return (
+            f"the owner locked {', '.join(called)}: a sub-agent may not call"
+            " it. A candidate may not move or copy a locked tool into a"
+            " sub-agent"
+        )
+    for tool_id in tools:
+        if not tool_id.startswith(CODE_TOOL):
+            continue
+        path = f"/api/projects/{project_id}/code_tools/{tool_id[len(CODE_TOOL) :]}"
+        try:
+            row = await call("GET", path)
+        except KilnError as exc:
+            return f"code tool {tool_id} could not be read ({exc})"
+        wraps = lock.wraps(row.get("tool_allowlist") if isinstance(row, dict) else None)
+        if wraps is not None:
+            return f"code tool {tool_id}: {wraps}"
+    return None
+
+
+async def sub_agent_lock_refusal(
+    call: Call, project_id: str, lock: ToolLock, tool_ids: Sequence[str]
+) -> str | None:
+    """Why the sub-agents among `tool_ids` break the owner's tool lock, or
+    None. A sub-agent that the baseline attached at the start is not new,
+    as for a code tool. Each new one, and each sub-agent of it,
+    `MAX_USAGE_DEPTH` levels down, is checked with
+    `sub_agent_props_lock_refusal`. A tool that cannot be read is refused."""
+    if not lock or lock.broken is not None:
+        return None
+    new = [
+        t
+        for t in dict.fromkeys(tool_ids)
+        if t.startswith(KILN_TASK_TOOL_PREFIX) and t not in lock.baseline_tools
+    ]
+    if not new:
+        return None
+    try:
+        tree = await read_sub_agent_tree(
+            call, project_id, {"tools_config": {"tools": new}}, with_task=False
+        )
+    except KilnError as exc:
+        return (
+            f"the sub-agent tool(s) {', '.join(new)} could not be read ({exc}),"
+            " so the tool lock cannot be checked"
+        )
+    for tool_id, sub in tree.items():
+        if sub is None:
+            return f"{tool_id} could not be read, so the tool lock cannot be checked"
+        refusal = await sub_agent_props_lock_refusal(
+            call, project_id, lock, sub.properties
+        )
+        if refusal is not None:
+            return f"sub-agent tool {tool_id}: {refusal}"
+    return None
 
 
 # ---- what a run created ----

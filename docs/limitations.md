@@ -279,16 +279,20 @@ calls as a tool. The latency of a run is the time of its own model calls,
 so a run config that calls a sub-agent has no latency number: it cannot win
 under `--objective speed`. When your baseline calls a sub-agent, its numbers
 are a lower bound, so a candidate that drops the sub-agent and still beats
-them wins; a candidate that keeps one cannot. The cost of such a run is
-measured only when Kiln writes the sub-agent's usage in the run that calls
-it (Kiln-AI/Kiln#2077, not merged when this was written). The loop tests
+them wins; a candidate that keeps one cannot. Under `--objective speed`,
+an arm that adds a sub-agent ends before any spend, as a RAG arm does. The
+cost of such a run is measured only when Kiln writes the sub-agent's usage
+in the run that calls it (Kiln-AI/Kiln#2077, merged on 2026-11-30: a
+Kiln server from before it does not). The loop tests
 each run for that, and it never adds the numbers itself. On a Kiln that
 does not, the cost is not measured either: the run config cannot win under
 `--objective cost`, and the spend of the run, the budget and a spending cap
 leave the sub-agent's calls out. A failed sub-agent call, and a code tool
 whose allowlist holds a sub-agent, count as sub-agent calls for both
 numbers. A failed call that spent nothing withholds the cost too: code
-cannot tell it from an earlier Kiln. Each experiment's record, and the report's `## Sub-agents (code-computed)`
+cannot tell it from an earlier Kiln. A "Keep it." arm that calls a
+sub-agent is never promoted on a tie: its latency is not measured. Each
+experiment's record, and the report's `## Sub-agents (code-computed)`
 section, say what was measured.
 
 **The input transform lever is for single-turn tasks, and its check reads

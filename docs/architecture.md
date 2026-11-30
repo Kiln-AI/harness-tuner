@@ -3287,11 +3287,21 @@ search, are in no cost figure and not in `--budget-usd`. The latency of a
 run is the time of its model calls, so it leaves out the time of a search.
 So under `--objective speed` or `cost`, an arm that adds or replaces a RAG
 tool ends before its measurement, a dead end with the reason "cost and
-latency not measured" (`rag_lever.NOT_MEASURED`, event `rag`, status
-`not_measured`). It cannot win on cost or speed. An arm that keeps its
-parent's RAG tools is measured: the searches are left out of both arms.
-The sub-agent lever has a guard of the same kind; the two are to be joined
-in one rule.
+latency not measured" (`rag_lever.NOT_MEASURED`, events `not_measured` and
+`rag`, status `not_measured`). It cannot win on cost or speed. Under
+`--objective quality` it is measured, and its rows and its bundle carry no
+cost and no latency, with the same line on the record. An arm that keeps
+its parent's RAG tools is measured: the searches are left out of both
+arms.
+
+This is one rule with the sub-agent lever (`unmeasured.py`): a lever whose
+work a run's usage leaves out ends an arm that adds or replaces it before
+any spend, when the objective decides on a metric it leaves out, and the
+wording is "<metrics> not measured: <why>" for both. A sub-agent leaves out
+the latency always, and the cost only on a run that does not hold the
+sub-agent's spend, so it ends an arm under speed only (section 20.4). What
+stays separate: the per-run cost test of a sub-agent, and the lower bound
+of a baseline that calls one.
 
 **A broken search.** None of the lever's dead ends is about a search that
 fails: a search call that returns an error is still a call, so the lever
@@ -3415,12 +3425,22 @@ how a reader tells the two cases, by the Kiln change's own statement. So
 the cost of a run that calls a sub-agent is measured when EVERY tool
 message that answers such a call has the key (`sub_agents.cost_measured`;
 a failed call and a code tool's call count, below), and not measured
-otherwise. The test is per run, with no version check, and the
-cost half of this section depends on Kiln-AI/Kiln#2077 as written.
+otherwise. The test is per run, with no version check. Kiln-AI/Kiln#2077
+was merged on 2026-11-30 (merge commit `350342a88`), and the test was
+checked against the merged code. A server from before that change still
+gives "not measured".
 
 **The guard.** A candidate must not win on a number that leaves its
 sub-agent out. A metric that is not measured is withheld, in code:
 
+- **Before any spend** (`unmeasured`, the rule that the RAG lever shares,
+  section 19). Under `--objective speed`, an arm that adds or replaces a
+  sub-agent ends as a dead end before a drive: "latency not measured: the
+  latency of a run leaves out a sub-agent's time, so an arm that adds or
+  replaces a sub-agent cannot win on speed". "Adds" includes a new code
+  tool whose allowlist reaches a sub-agent. Under `--objective cost` the
+  arm is measured: the cost of a run can hold the sub-agent's spend, and
+  the per-run test below decides.
 - **Timing drives** (`latency.timed_drives`, which the measurement engine,
   the gate's paired pass and the baseline timing all use). A run config
   with a drive that calls a sub-agent has no latency in the result, on any
@@ -3458,7 +3478,24 @@ sub-agent out. A metric that is not measured is withheld, in code:
 
 So a run config that calls a sub-agent can never win under `--objective
 speed`. Under `--objective cost` it can win only on a Kiln that writes the
-sub-agent's usage in the run.
+sub-agent's usage in the run (Kiln-AI/Kiln#2077 and later).
+
+**Promotion on a tie** (`tie.metric_reasons`, section 9). Its "not worse"
+test needs a complete paired comparison of cost and latency on val. The
+latency of a candidate that calls a sub-agent is withheld, so its
+comparison is incomplete, and the test refuses the tie: a "Keep it." arm
+that calls a sub-agent is never promoted on a tie. It is promoted only
+when it wins.
+
+**The owner's tool lock** (section 17). A run config that drops a locked
+tool is refused, so a locked tool cannot move out of the subject. A new
+sub-agent cannot call one either: `create_sub_agent` refuses a run config
+that attaches a locked tool or a code tool whose allowlist names one, and
+`create_run_config` and the loop's lock check
+(`orchestrator.tool_lock_refusal`) refuse a run config that attaches a new
+`kiln_task::` tool whose sub-agent does, three levels down
+(`sub_agents.sub_agent_lock_refusal`). A sub-agent that the baseline
+attached at the start is not new.
 
 **For information.** `read_sub_agent_usage` gives the usage of the
 sub-agent calls of one run: the tokens and the cost from the tool message

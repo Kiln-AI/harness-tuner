@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
-from kiln_harness_tuner import input_transform, rag_lever, tie
+from kiln_harness_tuner import input_transform, rag_lever, tie, unmeasured
 from kiln_harness_tuner.analysis import (
     AnalysisError,
     MeasurementFailed,
@@ -110,7 +110,11 @@ from kiln_harness_tuner.stop_rules import (
     merge_rules,
     noise_flip_rate,
 )
-from kiln_harness_tuner.sub_agents import sub_agent_tool_ids
+from kiln_harness_tuner.sub_agents import (
+    read_sub_agent_reach,
+    sub_agent_tool_ids,
+    tool_ids_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -904,10 +908,10 @@ async def _is_model_swap(ctx: Ctx, parent_rc_id: str, rc_id: str) -> bool:
 # holds a sub-agent's time, and its cost holds a sub-agent's only when Kiln
 # wrote that usage in the run (`kiln_harness_tuner.sub_agents`).
 SUB_AGENT_NOT_MEASURED_NOTE = (
-    "latency: not measured. A run config of this comparison attaches the"
-    " sub-agent tool(s) {tools}, and the latency of a run leaves a"
-    " sub-agent's time out. A row has a cost only when each of its runs"
-    " holds the sub-agent's usage: with no cost on a row, the cost is not"
+    unmeasured.SUB_AGENT.line.replace("{", "{{").replace("}", "}}")
+    + ": a run config of this comparison attaches the sub-agent tool(s)"
+    " {tools}. A row has a cost only when each of its runs holds the usage"
+    " of each sub-agent call: with no cost on a row, the cost is not"
     " measured either"
 )
 
@@ -920,6 +924,31 @@ async def _sub_agent_tools(ctx: Ctx, rc_id: str) -> tuple[str, ...]:
     except Exception as exc:
         ctx.log.event("sub_agent_check_unavailable", rc_id=rc_id, error=repr(exc)[:200])
         return ()
+
+
+async def _adds_sub_agent(ctx: Ctx, parent_rc_id: str, rc_id: str) -> bool:
+    """Can the arm call a sub-agent that its parent cannot: a new
+    `kiln_task::` tool, or a new code tool whose allowlist reaches one
+    (`sub_agents.read_sub_agent_reach`)? A run config whose tools cannot be
+    read counts as yes when the arm adds a tool: the rule then fails
+    closed."""
+    try:
+        parent_props = await rc_props(ctx, parent_rc_id)
+        child_props = await rc_props(ctx, rc_id)
+        parent = await read_sub_agent_reach(
+            ctx.kiln.call, ctx.target.project_id, parent_props
+        )
+        child = await read_sub_agent_reach(
+            ctx.kiln.call, ctx.target.project_id, child_props
+        )
+    except Exception as exc:
+        ctx.log.event("sub_agent_check_unavailable", rc_id=rc_id, error=repr(exc)[:200])
+        return True
+    if not child.known:
+        return bool(set(tool_ids_of(child_props)) - set(tool_ids_of(parent_props)))
+    return bool(child.names - parent.names) or bool(
+        set(child.direct.values()) - set(parent.direct.values())
+    )
 
 
 async def _changes_sub_agents(ctx: Ctx, parent_rc_id: str, rc_id: str) -> bool:
@@ -1125,19 +1154,22 @@ async def _execute_plan_item(
         if isinstance(rag, ItemOutcome):
             return rag
 
-    if rag is not None and is_efficiency(ctx.objective):
-        # Under speed or cost, the arm would win on a cost and a latency that
-        # leave out its searches (`rag_lever.NOT_MEASURED`). It ends before
-        # any train spend. Apart from the sub-agent guard: join the two in
-        # one "metric not measured" rule when both are merged.
-        return await _rag_dead_end(
-            ctx,
-            item,
-            exp_mem,
-            f"{rag_lever.NOT_MEASURED} (objective {ctx.objective})",
-            rc_id=rc_id,
-            status="not_measured",
-        )
+    # A lever whose work a run's usage leaves out (`unmeasured`): RAG
+    # (cost and latency) and a sub-agent (latency). Under speed or cost an
+    # arm that adds or replaces one, and whose lever leaves out the
+    # objective's metric, cannot win: it ends before any train spend.
+    if is_efficiency(ctx.objective):
+        left_out = [
+            *([unmeasured.RAG] if rag is not None else []),
+            *(
+                [unmeasured.SUB_AGENT]
+                if await _adds_sub_agent(ctx, parent_rc_id, rc_id)
+                else []
+            ),
+        ]
+        ends = unmeasured.ends_arm(ctx.objective, left_out)
+        if ends is not None:
+            return await _not_measured_end(ctx, item, exp_mem, ends, rc_id=rc_id)
     # Promotion on a tie (`kiln_harness_tuner.tie`): the technique document
     # that the plan and the build named, read by code. An arm whose technique
     # says "Keep it." need not show a gain to reach the val gate.
@@ -1282,6 +1314,17 @@ async def _execute_plan_item(
             measurement_notes.append(
                 SUB_AGENT_NOT_MEASURED_NOTE.format(tools=", ".join(sub_tools))
             )
+    if rag is not None:
+        # The joined rule (`unmeasured`), under quality: the arm adds or
+        # replaces a RAG tool, so its cost and latency leave out each
+        # search. The rows and the bundle carry no such number, as for a
+        # sub-agent, and the record says why.
+        bundle.latency = bundle.cost = None
+        for row in bundle.per_eval:
+            row.latency = row.cost = None
+        measurement_notes.append(
+            f"{unmeasured.RAG.line}: the arm adds or replaces a RAG tool"
+        )
 
     # `successful` is the ticket into the val gate, and the code
     # rule is its floor — the analyzer keeps its interpretation and may veto,
@@ -1565,6 +1608,39 @@ async def _rag_dead_end(
         rc_id=rc_id,
         status=status,
         line=f"rag {rc_id or item.id}: {reason}",
+    )
+    ctx.log.event("item_detail", item_id=item.id, detail=f"dead end: {reason}")
+    return _outcome(item, "dead_end", rc_id=rc_id, experiment_memory_id=exp_mem)
+
+
+async def _not_measured_end(
+    ctx: Ctx,
+    item: ExperimentItem,
+    exp_mem: str,
+    lever: unmeasured.Unmeasured,
+    *,
+    rc_id: str,
+) -> ItemOutcome:
+    """End an arm on the joined "not measured" rule (`unmeasured`): a dead
+    end before any train spend, with the same wording for each lever. One
+    `not_measured` event names the lever. The RAG lever also keeps its own
+    `rag` event."""
+    reason = f"{lever.end_reason} (objective {ctx.objective})"
+    ctx.log.event(
+        "not_measured",
+        item_id=item.id,
+        rc_id=rc_id,
+        lever=lever.lever,
+        objective=ctx.objective,
+        line=f"{lever.lever} {rc_id}: {reason}",
+    )
+    if lever is unmeasured.RAG:
+        return await _rag_dead_end(
+            ctx, item, exp_mem, reason, rc_id=rc_id, status="not_measured"
+        )
+    reason = f"sub-agent: {reason}"
+    await _experiment_write(
+        ctx, item.id, "mark_dead_end", ctx.memory.mark_dead_end(exp_mem, reason[:200])
     )
     ctx.log.event("item_detail", item_id=item.id, detail=f"dead end: {reason}")
     return _outcome(item, "dead_end", rc_id=rc_id, experiment_memory_id=exp_mem)

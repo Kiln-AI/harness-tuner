@@ -282,7 +282,8 @@ process has stopped.
 
 **Sub-agents.** A run config can attach a sub-agent: another Kiln task that
 the agent calls as a tool. The loop books what Kiln reports for each run,
-and it adds nothing for a sub-agent itself. With Kiln-AI/Kiln#2077, Kiln
+and it adds nothing for a sub-agent itself. With Kiln-AI/Kiln#2077 (merged
+on 2026-11-30), Kiln
 writes the sub-agent's tokens and cost in the run that calls it, so the
 spend holds them. On a Kiln without that change, a run's usage leaves the
 sub-agent's calls out, an eval job keeps no record of them, and

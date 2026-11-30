@@ -287,7 +287,8 @@ Links to the techniques:
 - the playbooks `fit-the-tool-layer-to-the-agent` (step 6) and
   `change-the-surface-not-the-words` (step 5). The playbook
   `cheaper-or-faster` has no link: an arm with a sub-agent cannot win on
-  speed, and it can win on cost only on a Kiln with Kiln-AI/Kiln#2077.
+  speed, and it can win on cost only on a Kiln with Kiln-AI/Kiln#2077
+  (merged on 2026-11-30).
   The owners decide whether a "cheaper" step belongs there when that
   change is in the Kiln that the tuner requires.
 

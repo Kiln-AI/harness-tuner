@@ -228,6 +228,7 @@ from kiln_harness_tuner.sub_agents import (
     MAX_USAGE_DEPTH,
     created_sub_agents,
     read_sub_agent,
+    sub_agent_lock_refusal,
     sub_agent_tool_ids,
     tool_ids_of,
 )
@@ -4116,6 +4117,10 @@ async def tool_lock_refusal(ctx: Ctx, rc_id: str) -> str | None:
         if wraps is not None:
             refusal = f"code tool {tool_id}: {wraps}"
             break
+    if refusal is None:
+        refusal = await sub_agent_lock_refusal(
+            ctx.kiln.call, ctx.target.project_id, lock, tools
+        )
     ctx._rc_lock_refusals[rc_id] = refusal
     return refusal
 

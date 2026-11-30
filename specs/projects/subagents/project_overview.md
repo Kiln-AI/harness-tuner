@@ -132,9 +132,9 @@ choices that the owner can change: each one is the conservative choice.
     sub-agent out. So its cost counts as measured for a run only when that
     run holds the sub-agent's usage, and its latency never counts as
     measured. Section 3 has the test and the guard. **The cost half
-    depends on Kiln-AI/Kiln#2077 as written** (open, not merged, on
-    2026-11-25). **Latency stays not measured** for a candidate that calls
-    a sub-agent, with or without that change: this is open with the owner.
+    depends on Kiln-AI/Kiln#2077**, open on 2026-11-25 and merged on
+    2026-11-30 (merge commit `350342a88`). **Latency stays not measured**
+    for a candidate that calls a sub-agent, with or without that change.
 11. **An arm that adds, drops or replaces a sub-agent gets timing
     drives**, under every objective. The lever check reads their traces
     before a judge is paid for, and they give the usage of the sub-agent's
@@ -157,6 +157,18 @@ choices that the owner can change: each one is the conservative choice.
     from a parent: the carry of `create_run_config` is not used. A
     sub-agent that the user made can have a transform: the integrity
     checks read it as one more file of the sub-agent.
+16. **(2026-12-01) One "not measured" rule with the RAG lever.** Under
+    `--objective speed`, an arm that adds or replaces a sub-agent ends
+    before any spend, as a RAG arm does under speed and cost
+    (`unmeasured.py`). Before, it got timing drives and stopped with
+    "latency not measured". Under cost it is still measured, because the
+    per-run test can find its cost.
+17. **(2026-12-01) The owner's tool lock reaches into a sub-agent.** A new
+    sub-agent may not attach a locked tool, nor a code tool whose allowlist
+    names one. Dropping a locked tool from the subject was refused before.
+18. **(2026-12-01) Promotion on a tie.** The tie's "not worse" test needs a
+    complete paired latency comparison, so a "Keep it." arm that calls a
+    sub-agent is never promoted on a tie. The tie rule is not changed.
 
 ## 3. The finding on cost and latency
 
@@ -191,8 +203,9 @@ the wall-clock time of the request.
 
 ### Kiln-AI/Kiln#2077
 
-Read from the pull request as written on 2026-11-25. A review can still
-change it.
+Read from the pull request as written on 2026-11-25, again at head
+`9c9314f28` on 2026-11-29, and in the merged code on 2026-12-01 (merge
+commit `350342a88`, from head `b1b76943a`).
 
 - A run's `usage` and `cumulative_usage` then hold the tokens and the
   cost of each sub-agent call. This holds in an eval job too, and it does
@@ -222,6 +235,18 @@ change it.
   guard of this project did not see it: such a run had a latency and a
   cost, both without the sub-agent. A code tool that calls a sub-agent was
   not seen either.
+- Merged code (2026-12-01). The changes after `9c9314f28` change how much
+  a `usage` key holds, not where it is: a sub-agent's paid refusal or
+  content-filter reply is counted; a code tool that an outer code tool
+  stops records the inner spend; a stop during parallel tool calls
+  records the spend of each finished and stopped call; a sub-agent's
+  run-ending error carries the spend of each run it passes through, so a
+  code tool that recovers from it has a higher `usage`; a reply with
+  `task_response` and other tool calls is refused before any tool runs.
+  The three kinds of tool message, their `usage` key and the absence of
+  `kiln_task_tool_data` on an error or a code tool's message are the same.
+  So `sub_agent_calls`, `latency_measured` and `cost_measured` did not
+  change. Nothing is left to wait for.
 
 ### How the tuner knows which case it is in
 

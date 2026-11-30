@@ -177,9 +177,10 @@ change.
 - The archive and the report section do not run after a quota stop, a
   crash or an interrupt. The registry still names what the run created.
 - The usage reader makes one read for each sub-agent call of a drive.
-- The cost test depends on Kiln-AI/Kiln#2077 as written: the `usage` key
-  on the sub-agent tool message. A change of that key in review turns the
-  test off, and the cost is then not measured.
+- The cost test reads the `usage` key that Kiln-AI/Kiln#2077 (merged on
+  2026-11-30) writes on a sub-agent's tool message, on a failed call's
+  error message and on a code tool's message. A later change of that key
+  turns the test off, and the cost is then not measured.
 - With a sub-agent in the baseline, a candidate that keeps one cannot be
   compared with it on speed. A candidate that drops it is compared with
   the baseline's lower bound.

@@ -100,6 +100,8 @@ from kiln_harness_tuner.sub_agents import (
     read_sub_agent_reach,
     read_sub_agent_tree,
     read_sub_agent_usage,
+    sub_agent_lock_refusal,
+    sub_agent_props_lock_refusal,
     tool_ids_of,
 )
 
@@ -687,10 +689,7 @@ class Gateway:
         for item, row in train_rows:
             if wanted is not None and item not in wanted:
                 continue
-            if reach is None and not calls_no_tool(row):
-                reach = await rc_reach(
-                    self.call, self.s.project_id, self.s.task_id, req.run_config_id
-                )
+            reach = await self._row_reach(req.run_config_id, row, reach)
             rows.append(
                 self._result_row(req, config_id, item, row, writer, reach or NO_REACH)
             )
@@ -775,8 +774,12 @@ class Gateway:
         # One record for each item: replicate rows fold into the mean of
         # their scores, as the measurement engine folds them
         # (`analysis._runs_by_item`), and a skipped row is not a score.
+        reach: SubAgentReach | None = None  # read once, when a row needs it
         for item, row in failure_cards.fold_rows(train_rows):
-            view = self._result_row(results, config_id, item, row, writer)
+            reach = await self._row_reach(req.run_config_id, row, reach)
+            view = self._result_row(
+                results, config_id, item, row, writer, reach or NO_REACH
+            )
             passed, failed = failure_cards.verdict(view.scores, specs)
             if passed is None or view.skipped_reason:
                 unscored += 1
@@ -910,6 +913,16 @@ class Gateway:
             trace_summary=view.trace_summary,
             **shown,
         )
+
+    async def _row_reach(
+        self, rc_id: str, row: dict[str, Any], reach: SubAgentReach | None
+    ) -> SubAgentReach | None:
+        """The sub-agent reach of the run config, read the first time a row
+        may have called a tool (`sub_agents.rc_reach`). A row that called
+        no tool needs none."""
+        if reach is None and not calls_no_tool(row):
+            reach = await rc_reach(self.call, self.s.project_id, self.s.task_id, rc_id)
+        return reach
 
     def _result_row(
         self,
@@ -1944,6 +1957,13 @@ class Gateway:
             refusal = lock.wraps(allowlist)
             if refusal is not None:
                 raise GatewayError(f"code tool {tool_id}: {refusal}")
+        # A new sub-agent may not call a locked tool either: the subject
+        # could reach it through the sub-agent, as through a wrapper.
+        refusal = await sub_agent_lock_refusal(
+            self.call, self.s.project_id, lock, tools
+        )
+        if refusal is not None:
+            raise GatewayError(refusal)
 
     async def _tools_of(self, tool_id: str, cache: dict[str, list[str]]) -> list[str]:
         """The tools that `tool_id` can call, read once per check: the stored
@@ -2352,6 +2372,13 @@ class Gateway:
                 f" a code tool that reaches one: {paths}. These tools read and"
                 " write the loop's own records"
             )
+        # The owner's tool lock: the sub-agent may not call a locked tool,
+        # directly or through a code tool.
+        refusal = await sub_agent_props_lock_refusal(
+            self.call, self.s.project_id, self.s.tool_lock, props
+        )
+        if refusal is not None:
+            raise GatewayError(f"a sub-agent's run config: {refusal}")
         notes = await self._sub_agent_mode(props, req.output_json_schema is not None)
         run = self.s.run_dir.name if self.s.run_dir is not None else "a run"
         note = (

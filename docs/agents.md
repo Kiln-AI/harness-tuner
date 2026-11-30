@@ -332,10 +332,11 @@ caution. Code changes no verdict for it. On a classifier task the bundle's
 train beside the classes that the items expect
 ([architecture.md](architecture.md) section 7.4).
 `measurement_notes` names each metric that is not measured because a run
-config of the comparison calls or attaches a sub-agent: the latency always,
-and the cost when the runs do not hold the sub-agent's usage. The rows and
-the bundle then carry no number for that metric
-([architecture.md](architecture.md) section 20.4).
+config of the comparison calls or attaches a sub-agent (the latency always,
+and the cost when the runs do not hold the sub-agent's usage), or because
+the arm adds or replaces a RAG tool (the cost and the latency). The rows
+and the bundle then carry no number for that metric
+([architecture.md](architecture.md) sections 19 and 20.4).
 
 **Must return** `ExperimentResult`:
 

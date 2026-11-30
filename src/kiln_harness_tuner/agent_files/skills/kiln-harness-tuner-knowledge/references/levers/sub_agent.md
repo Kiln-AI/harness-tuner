@@ -85,16 +85,15 @@ Rules of the object:
 - No value from a train item goes into the sub-agent's prompt, its tool
   description or its schemas. Code searches each build for copies of train
   content and of eval text, in the sub-agent's text as in the subject's.
-- **The latency of a request that calls a sub-agent is not measured.** The
-  latency of a run is the time of its own model calls. So a run config
-  whose drives call a sub-agent has no latency in any comparison, and it
-  cannot win on speed.
+- **The latency of a request that calls a sub-agent is not measured**: a
+  run's latency is the time of its own model calls. Under `--objective
+  speed`, an arm that adds a sub-agent ends before any spend.
 - **Its cost is measured only when the Kiln server writes the sub-agent's
-  usage in the run that calls it.** On a server that does not, the cost is
-  not measured either, and the arm cannot win on cost. The experiment's
-  record says which of the two was measured, and a train result row says
-  it too (`usage_note`). The record also gives the usage of the
-  sub-agent's calls, for information.
+  usage in the run** (Kiln-AI/Kiln#2077 and later). Else the arm cannot win
+  on cost. The record and a train result row (`usage_note`) say what was
+  measured, and give the usage of the sub-agent's calls.
+- A tool that the owner locked stays on the subject. A sub-agent may not
+  attach it, or a code tool that calls it.
 - Code checks that the lever was applied: a new sub-agent that no timed
   drive calls ends the arm as `lever not applied`.
 - The gateway does not show the sub-agent's own trace. The subject's trace
