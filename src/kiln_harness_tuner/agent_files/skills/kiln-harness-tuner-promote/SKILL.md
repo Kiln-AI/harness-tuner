@@ -221,7 +221,10 @@ above, and never pick a winner because its technique says to keep it.
 When you return no winner (and no `blocked_on`), code runs its own test: a
 `keep` candidate that is not worse on every eval, on cost and on latency
 is promoted "on design grounds". Never set `grounds` or `technique_id` in
-your decision: code sets both, and resets any value that you return.
+your decision: code sets both, and resets any value that you return. A
+`keep` candidate on which too few val items differ for the gain test is
+not in your input: only the tie test judges it, and code refuses it as a
+winner that you name.
 
 **Exactly one winner, or zero.** Zero is a valid outcome — promoting on
 "many improved, a few regressed" is normal, but a candidate that doesn't

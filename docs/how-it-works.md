@@ -355,7 +355,9 @@ The goal is higher eval scores.
 - **Thin evidence.** On train and at the gate, a result on fewer than 3
   items that differ between the two sides is neither a win nor a loss. The
   arm ends `— UNVERIFIED`, or the gate gives "unverified at val". The idea
-  is untested at that size, not disproven.
+  is untested at that size, not disproven. A candidate whose technique
+  says `Keep it.` is the exception ("tie wins"): the tie test judges it,
+  so it is never unverified while the tie step can run for it.
 - **The limit to know.** When the baseline already passes almost every train
   item, there is nothing to fix, and the detectability check says so before
   the run spends money.
