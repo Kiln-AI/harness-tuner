@@ -389,6 +389,9 @@ TIE_VAL = list(BASE_VAL)
 SWAP_VAL = [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0]  # one fixed, one broke
 LOSS_VAL = [0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]  # one broke
 GAIN_VAL = [1.0] * 8
+# Four items differ (two fixed, two broke): the gain test can judge it, and
+# it shows no gain. The agent ranks such a candidate.
+SWAP4_VAL = [0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
 
 
 def _planned_item(item_id: str, technique_id: str | None, **kwargs):
@@ -523,9 +526,12 @@ async def test_the_evidence_step_ran_first_and_chose_no_winner(tmp_path):
     await orchestrate(ctx, "g", timeout_mins=180)
     (rule,) = _events(ctx, "promotion_rule")
     assert rule["decision"].winner_rc_id is None
-    assert "no targeted row improved" in rule["decision"].rationale
+    # 0 of 8 val items differ: the gain test says "unverified", and the tie
+    # test judges the candidate (tie wins).
+    assert "unverified" in rule["decision"].rationale
     (promo,) = _events(ctx, "tie_promotion")
-    assert "no targeted row improved" in promo["evidence_rationale"]
+    assert "unverified" in promo["evidence_rationale"]
+    assert _promoted(ctx)
 
 
 async def test_a_swap_with_a_net_of_zero_is_a_tie(tmp_path):
@@ -642,6 +648,11 @@ async def test_a_run_makes_one_promotion_on_a_tie(tmp_path):
 
 async def test_a_real_gain_is_promoted_on_evidence_as_before(tmp_path):
     ctx = _tie_ctx(tmp_path, gate_agent="always")
+    # Three baseline failures fixed: enough items differ for a verdict.
+    ctx.kiln.pending[("eval_1", "rc_base", "val")] = [
+        make_run(f"v{n}", accuracy=v)
+        for n, v in enumerate([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    ]
     ctx.kiln.pending[("eval_1", "rc_cand", "val")] = [
         make_run(f"v{n}", accuracy=v) for n, v in enumerate(GAIN_VAL)
     ]
@@ -669,7 +680,7 @@ async def test_a_promotion_on_a_tie_closes_no_issue(tmp_path):
 
 
 async def test_the_agent_says_no_winner_and_code_settles_the_tie(tmp_path):
-    ctx = _tie_ctx(tmp_path, gate_agent="always")
+    ctx = _tie_ctx(tmp_path, gate_agent="always", cand_val=SWAP4_VAL)
     ctx.dispatch.queue("promote_best", decision(None, "nothing moved on val"))
     await orchestrate(ctx, "g", timeout_mins=180)
     assert _promoted(ctx)
@@ -697,7 +708,7 @@ async def test_no_agent_promotes_on_a_tie(tmp_path):
 
 
 async def test_a_gate_held_on_a_constraint_is_not_settled_by_a_tie(tmp_path):
-    ctx = _tie_ctx(tmp_path, gate_agent="always")
+    ctx = _tie_ctx(tmp_path, gate_agent="always", cand_val=SWAP4_VAL)
     ctx.dispatch.queue(
         "promote_best", decision(None, "blocked on c1", blocked_on="constraint_1")
     )
@@ -714,7 +725,8 @@ async def test_a_keep_arm_with_no_train_gain_reaches_the_gate(tmp_path):
     await orchestrate(ctx, "g", timeout_mins=180)
     (train,) = _events(ctx, "tie_train_rule")
     assert train["rule_ok"] is True
-    assert "did not improve" in train["gain_rule_reasons"][0]
+    # The gain test cannot judge it (no item differs); the tie rule does.
+    assert train["gain_rule_reasons"]
     (rule,) = _events(ctx, "success_rule")
     assert rule["rule_ok"] is True and rule["on_tie"] is True
     # The analyzer was told the rule of this arm.
@@ -811,13 +823,10 @@ async def test_a_keep_arm_that_is_worse_on_train_says_so(tmp_path):
     assert any(r.startswith("no gain either: ") for r in rule["reasons"])
 
 
-async def test_two_candidates_a_tie_wins_and_the_loser_keeps_its_own_reason(
-    tmp_path,
-):
-    """Two candidates go to the agent, which picks no winner. The `Keep it.`
-    candidate wins on a tie. The other one lost on its own numbers, so its
-    record gives that reason, not "passed over"."""
-    ctx = _tie_ctx(tmp_path, gate_agent="always")
+def _two_candidates(ctx, other_val: list[float], other_technique: str) -> None:
+    """Replace the plan of `_tie_ctx` with two arms: `w1-1`, a "Keep it."
+    arm (rc_cand), and `w1-2`, an arm on `other_technique` (rc_other) whose
+    val scores are `other_val`."""
     kiln, d = ctx.kiln, ctx.dispatch
     d.queues["batch_plan"].clear()
     d.queues["create_experiment_rc"].clear()
@@ -826,7 +835,7 @@ async def test_two_candidates_a_tie_wins_and_the_loser_keeps_its_own_reason(
         ok(
             make_plan(
                 _planned_item("w1-1", "t-keep"),
-                _planned_item("w1-2", "t-move", issue_memory_id="issue_2"),
+                _planned_item("w1-2", other_technique, issue_memory_id="issue_2"),
             )
         ),
         ok(make_plan(loop_exit="done")),
@@ -839,25 +848,162 @@ async def test_two_candidates_a_tie_wins_and_the_loser_keeps_its_own_reason(
             RcBuildResult(
                 rc_id="rc_cand" if mine else "rc_other",
                 build_notes="built",
-                technique_id="t-keep" if mine else "t-move",
+                technique_id="t-keep" if mine else other_technique,
             )
         )
 
     d.queue("create_experiment_rc", build, build)
     d.queue("analyze_experiment_results", ok(make_result()))
-    d.queue("promote_best", decision(None, "nothing beat the baseline"))
     kiln.pending[("eval_1", "rc_other", "train")] = [
         make_run(f"train{n}", accuracy=1.0) for n in range(8)
     ]
     kiln.pending[("eval_1", "rc_other", "val")] = [
-        make_run(f"v{n}", accuracy=v) for n, v in enumerate(TIE_VAL)
+        make_run(f"v{n}", accuracy=v) for n, v in enumerate(other_val)
     ]
     kiln.run_configs.append(_rc("rc_other"))
+
+
+def _same_tie_decision(ctx) -> None:
+    """The one decision that every gate path must reach for the "Keep it."
+    candidate rc_cand with 0 of 8 val items that differ: promoted on a tie."""
+    assert _promoted(ctx)
+    decided = _final_decision(ctx)
+    assert (decided.winner_rc_id, decided.grounds) == ("rc_cand", "design")
+    assert decided.technique_id == "t-keep"
+    # It was never marked unverified (tie wins).
+    for marks in _events(ctx, "gate_unverified"):
+        assert "rc_cand" not in marks["unverified"]
+
+
+@pytest.mark.parametrize("gate_agent", ["auto", "always"])
+async def test_tie_wins_with_one_candidate(tmp_path, gate_agent):
+    ctx = _tie_ctx(tmp_path, gate_agent=gate_agent)
     await orchestrate(ctx, "g", timeout_mins=180)
-    assert _promoted(ctx) and _final_decision(ctx).grounds == "design"
+    _same_tie_decision(ctx)
+    # No agent ranks a candidate that only the tie test can judge.
+    assert not ctx.dispatch.calls_to("promote_best")
+
+
+async def test_tie_wins_when_every_candidate_is_thin(tmp_path):
+    """Both candidates have 0 differing val items. The other one is
+    unverified, exactly as on main; the "Keep it." one is judged by the tie
+    test, and no agent session is paid for."""
+    ctx = _tie_ctx(tmp_path, gate_agent="always")
+    _two_candidates(ctx, TIE_VAL, "t-move")
+    await orchestrate(ctx, "g", timeout_mins=180)
+    _same_tie_decision(ctx)
+    assert not ctx.dispatch.calls_to("promote_best")
+    (marks,) = _events(ctx, "gate_unverified")
+    assert list(marks["unverified"]) == ["rc_other"]
+    (recorded,) = _events(ctx, "rejection_recorded")
+    assert (recorded["rc_id"], recorded["reason"]) == ("rc_other", "unverified")
+
+
+async def test_tie_wins_beside_a_verified_candidate(tmp_path):
+    """The other candidate has a verdict (4 items differ, no gain): the agent
+    ranks it alone, picks no winner, and the tie test promotes the "Keep
+    it." candidate. The loser keeps the reason of its own table."""
+    ctx = _tie_ctx(tmp_path, gate_agent="always")
+    _two_candidates(ctx, SWAP4_VAL, "t-move")
+    ctx.dispatch.queue("promote_best", decision(None, "nothing beat the baseline"))
+    await orchestrate(ctx, "g", timeout_mins=180)
+    _same_tie_decision(ctx)
+    (call,) = ctx.dispatch.calls_to("promote_best")
+    assert [t.rc_id for t in call.candidates] == ["rc_other"]
     (recorded,) = _events(ctx, "rejection_recorded")
     assert recorded["rc_id"] == "rc_other"
-    assert recorded["reason"] == "no gain"
+    assert recorded["reason"] in ("no gain", "gain not clear")
+
+
+async def test_an_agent_cannot_pick_a_tie_only_candidate_on_evidence(tmp_path):
+    ctx = _tie_ctx(tmp_path, gate_agent="always")
+    _two_candidates(ctx, SWAP4_VAL, "t-move")
+    ctx.dispatch.queue("promote_best", decision("rc_cand", "+0 on val"))
+    await orchestrate(ctx, "g", timeout_mins=180)
+    assert not _promoted(ctx)
+    (blocked,) = _events(ctx, "promotion_blocked")
+    assert blocked["winner_rc_id"] == "rc_cand"
+    assert "unverified" in blocked["reasons"][0]
+
+
+async def test_a_candidate_with_no_keep_stance_is_unverified_as_on_main(tmp_path):
+    ctx = _tie_ctx(tmp_path, technique_id="t-move")
+    await orchestrate(ctx, "g", timeout_mins=180)
+    assert not _promoted(ctx)
+    (marks,) = _events(ctx, "gate_unverified")
+    assert "rc_cand" in marks["unverified"]
+    (recorded,) = _events(ctx, "rejection_recorded")
+    assert recorded["reason"] == "unverified"
+
+
+# ---- an open owner question ----
+
+
+def _owner_question(smell: str | None, *, answered: bool = False):
+    from kiln_harness_tuner.schemas import OwnerDecision, OwnerOption, OwnerQuestion
+
+    return OwnerDecision(
+        question=OwnerQuestion(
+            question="Which text wins: the prompt or the skill?",
+            smell=smell,
+            options=[OwnerOption(label="The prompt"), OwnerOption(label="The skill")],
+        ),
+        memory_id="mem_q1",
+        status="answered" if answered else "open",
+        answer="The prompt" if answered else "",
+        answer_kind="option" if answered else None,
+    )
+
+
+def _store_question(ctx, decision) -> None:
+    """The question as the run keeps it: a task-scope `constraint` record
+    with the tag `owner_question`, `OPEN: ` until the owner answers."""
+    from kiln_harness_tuner.owner_questions import (
+        owner_record_content,
+        owner_record_overview,
+    )
+
+    ctx.kiln.add_memory(
+        owner_record_overview(decision),
+        "task::t1",
+        ["constraint", "owner_question"],
+        content=owner_record_content(decision),
+        memory_id=decision.memory_id,
+    )
+
+
+def _tag_issue(ctx, smell: str) -> None:
+    ctx.kiln.memories["issue_1"]["tags"] = ["issue", "smell", f"smell_{smell}"]
+
+
+@pytest.mark.parametrize("smell", ["conflicting-requirements", None])
+async def test_an_open_owner_question_blocks_the_tie(tmp_path, smell):
+    ctx = _tie_ctx(tmp_path)
+    _tag_issue(ctx, "conflicting-requirements")
+    _store_question(ctx, _owner_question(smell))
+    await orchestrate(ctx, "g", timeout_mins=180)
+    assert not _promoted(ctx)
+    (check,) = _events(ctx, "tie_check")
+    assert check["reasons"][0].startswith("an owner question is open (mem_q1")
+    # Blocked, the tie does not judge it: it is unverified, as on main.
+    (recorded,) = _events(ctx, "rejection_recorded")
+    assert recorded["reason"] == "unverified"
+
+
+async def test_an_answered_question_does_not_block_the_tie(tmp_path):
+    ctx = _tie_ctx(tmp_path)
+    _tag_issue(ctx, "conflicting-requirements")
+    _store_question(ctx, _owner_question("conflicting-requirements", answered=True))
+    await orchestrate(ctx, "g", timeout_mins=180)
+    _same_tie_decision(ctx)
+
+
+async def test_an_open_question_on_another_smell_does_not_block_the_tie(tmp_path):
+    ctx = _tie_ctx(tmp_path)
+    _tag_issue(ctx, "conflicting-requirements")
+    _store_question(ctx, _owner_question("a-long-prompt"))
+    await orchestrate(ctx, "g", timeout_mins=180)
+    _same_tie_decision(ctx)
 
 
 async def test_a_winner_code_refuses_gets_no_tie_step(tmp_path):
@@ -907,7 +1053,7 @@ def _outcome(item) -> ItemOutcome:
     )
 
 
-def test_a_merge_has_no_stance():
+async def test_a_merge_has_no_stance():
     ctx = make_ctx()
     ctx.tie_stances["rc_cand"] = TechniqueStance("t-keep", "keep")
     merge = ExperimentItem(
@@ -921,10 +1067,10 @@ def test_a_merge_has_no_stance():
     )
     table = _table(_row())
     candidate = GateCandidate("rc_cand", "mem_x", _outcome(merge))
-    _mark_tie_candidates(ctx, [candidate], [table])
+    await _mark_tie_candidates(ctx, [candidate], [table])
     assert table.tie is None
     # The same table for a fix item gets the stance.
-    _mark_tie_candidates(
+    await _mark_tie_candidates(
         ctx, [GateCandidate("rc_cand", "mem_x", _outcome(fix_item()))], [table]
     )
     assert table.tie == TieCheck(technique_id="t-keep", stance="keep")
@@ -937,7 +1083,7 @@ async def test_the_speed_and_cost_objectives_have_no_tie_step(objective):
     ctx.tie_stances["rc_cand"] = TechniqueStance("t-keep", "keep")
     table = _table(_row())
     candidate = GateCandidate("rc_cand", "mem_x", _outcome(fix_item()))
-    _mark_tie_candidates(ctx, [candidate], [table])
+    await _mark_tie_candidates(ctx, [candidate], [table])
     assert table.tie is None
     table.tie = TieCheck(technique_id="t-keep", stance="keep")
     no_winner = PromotionDecision(

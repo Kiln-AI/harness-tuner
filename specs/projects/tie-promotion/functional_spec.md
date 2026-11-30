@@ -205,7 +205,8 @@ are true:
   of a one-candidate gate, or the promotion agent;
 - the agent did not hold the gate on an open constraint (`blocked_on`);
 - at least one candidate has the stance `Keep it.`;
-- the run has not used its promotions on a tie.
+- the run has not used its promotions on a tie;
+- no owner question is open on the candidate's issue (section 6.2).
 
 So evidence comes first. A candidate with a proven gain wins as today. When
 the agent fails to answer (`promotion_skipped`), no tie step runs.
@@ -223,6 +224,43 @@ not judged, as today.
 The code checks that apply to every promotion still apply
 (`_apply_checked`): the integrity checks ran, and nothing blocked the
 winner.
+
+### 6.1 Tie wins: the thin-evidence rule
+
+The owner decided "tie wins" on 2026-11-30. The val gate gives "unverified
+at val" to a candidate whose targeted rows have fewer than 3 items that
+differ (`thin_evidence`). A `Keep it.` candidate is judged by the tie test,
+not by the gain test. So, while the tie step can run for it (stance `keep`,
+no owner block, limit not used):
+
+- code never marks it unverified (`_mark_unverified` skips it), and keeps
+  the gain test's reason in `TieCheck.gain_unverified`;
+- when the gain test cannot judge it, it is **tie-only**: no agent ranks
+  it, and no decision on the evidence can name it (code refuses such a
+  winner, as it refuses an unverified one);
+- when no candidate is left to rank, the tie step runs before the gate
+  returns.
+
+So the decision for a `Keep it.` candidate is the same with one candidate,
+with two or more that are all thin, and beside a candidate with a verdict.
+A tie-only candidate that the tie test does not keep gets the reason
+"unverified", as any candidate that thin. A candidate with no `keep` stance
+is unverified exactly as before.
+
+### 6.2 An open owner question blocks the tie
+
+A run must not settle the owner's policy without the owner. An arm that
+picks which of two texts wins can tie on the evals. So an open owner
+question (a task `constraint` record with the tag `owner_question`, `OPEN: `
+overview) blocks the tie step for a candidate when:
+
+- the question's `smell` is the smell of the candidate's issue (its
+  `smell_<id>` tag); or
+- the question names no smell: code cannot rule out a link.
+
+A blocked candidate gets the reason in `tie_check`, and is judged as any
+other candidate. An issue that cannot be read blocks too. An answered
+question does not block. The technique documents do not change.
 
 ## 7. What each phrase does
 

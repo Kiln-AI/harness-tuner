@@ -209,7 +209,15 @@ drop of 7 items is refused, unless other evals gain at least as much.
 
 **A promotion on a tie is "no clear loss" too.** Under `quality`, a
 candidate whose technique says `Keep it.` can be promoted with no gain
-(`specs/projects/tie-promotion/`). Code needs net items at zero or above,
+(`specs/projects/tie-promotion/`). The owner's choice is "tie wins": such a
+candidate is judged by the tie test ("not worse"), not by the gain test.
+So the thin-evidence rule below does not stop it: with fewer than 3 val
+items that differ, it is not "unverified at val", and no agent ranks it.
+It is promoted only when all of these hold: the plan and the build name the
+same `Keep it.` technique; the evidence step chose no other winner; no
+owner question is open on the smell of its issue (or with no smell, which
+code cannot link); and the run has not made a promotion on a tie yet. A
+run makes at most one. Code needs net items at zero or above,
 no eval down significantly, and no eval down by more than the noise that
 `--noise-check` measured on it. Without a noise check, no eval may lose
 an item. Cost and latency must not be clearly worse on a paired val sample
@@ -221,7 +229,9 @@ has no paired pass, so it is never promoted on a tie. The planner names the
 technique before the build, and the build must name the same one; that
 does not prove that the change follows the technique. Only a
 fix arm can be: a merge, an idea in no technique document, and a technique
-that says `It depends.` need a gain.
+that says `It depends.` need a gain. A `Keep it.` candidate that an open
+owner question blocks, or that comes after the limit, is judged as any
+other candidate, and can be "unverified".
 
 **A real gain on one or two items is never promoted.** The loop makes no
 decision on fewer than 3 items that differ between the two sides

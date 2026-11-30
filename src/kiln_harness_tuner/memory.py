@@ -801,8 +801,9 @@ class MemoryWriter:
 
         It is counted from the task's experiment records, which outlive a
         run. The idea of an arm is `ExperimentView.idea_key`: the lever and
-        the technique documents its hypothesis names. A failure is an arm
-        that ended REFUTED, NOT LANDED or DEAD END (`ExperimentView.failed`).
+        the technique document of its plan (`memory_schema.idea_key`). A
+        failure is an arm that ended REFUTED, NOT LANDED or DEAD END
+        (`ExperimentView.failed`).
         An arm that measures a run config again (`reused rc:`) and the arm
         that built it count once: failures are counted by run config, and an
         arm with no run config counts by its own record. A merge has no one
@@ -1166,6 +1167,7 @@ class MemoryWriter:
                 technique=work.technique,
                 head_to_head_group=work.head_to_head_group,
                 reused_rc_id=work.existing_rc_id,
+                technique_id=work.technique_id,
                 wildcard=work.wildcard,
                 target_items=tuple(work.target_items),
                 at_risk_items=tuple(work.at_risk_items),

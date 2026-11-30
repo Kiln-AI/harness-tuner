@@ -1199,8 +1199,10 @@ it would be refused. Four rules keep the state readable:
 
 **Rejected ideas and the three-failures rule.** An idea is "the same idea"
 when code can count it: the arm's lever (its `technique`, lower case) plus
-each technique document of the knowledge skill that its hypothesis names
-(`techniques/<id>.md`), sorted (`memory_schema.idea_key`). `FixOpening`
+the technique document of the knowledge skill that the plan applies
+(`FixWork.technique_id`), or, for a plan or a record from before that
+field, each document that its hypothesis names (`techniques/<id>.md`),
+sorted (`memory_schema.idea_key`). `FixOpening`
 writes it on an `idea:` line, and `record_verdict` carries the line over
 the analyzer's content (`CARRIED_KEYS`). A record from before the line
 existed gets the key from its lever alone: a verdict replaces the

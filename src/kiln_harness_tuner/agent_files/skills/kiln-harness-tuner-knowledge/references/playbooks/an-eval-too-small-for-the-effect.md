@@ -1,7 +1,7 @@
 ---
 title: An eval too small to show the effect
 description: The eval has too few items, or too few that fail, to show a change of the size you predict. Check the size before the arm, then aim at more items, a larger effect, or a merge.
-reviewed: 2026-11-25
+reviewed: 2026-11-30
 kind: eval
 applies_to: all
 ---
@@ -15,7 +15,10 @@ An arm can only win when enough items change. Two limits apply:
 - **Code's minimum.** The loop makes no decision on fewer than 3 items
   that differ between the two sides, on train and at the val gate. Below
   that, the arm ends `— UNVERIFIED`, or the gate gives "unverified at
-  val".
+  val". The exception is an arm whose technique says `Keep it.` in "If it
+  does not move the evals", under the quality objective: it does not need
+  a gain, and code judges it by "not worse" instead
+  ([promotion on a tie](../../SKILL.md)).
 - **Significance.** A significant win needs more: `train_detectability`
   gives `floor` and `fewest_wins` for each score, and `best_case_change`,
   the smallest change the eval can show in the best case.
@@ -67,7 +70,9 @@ eval with no room at all is
 ## What not to do yet
 
 - Do not plan an arm whose best case is fewer than 3 items. It costs a
-  build and a measurement, and it can only end unverified.
+  build and a measurement, and it can only end unverified. This does not
+  apply to an arm whose technique says `Keep it.` (see "Situation"): such
+  an arm is planned for no gain at all.
 - Do not read `— UNVERIFIED` or "unverified at val" as a failed idea. The
   idea is untested at this size. Do not stop work on it for that reason
   alone.

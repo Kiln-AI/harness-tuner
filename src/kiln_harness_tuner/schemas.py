@@ -402,8 +402,8 @@ class FailureNote(BaseModel):
 class RejectedIdea(BaseModel):
     """One idea that failed at least once on one issue, counted by code from
     the task's experiment records (`MemoryWriter.rejected_ideas`), over
-    every run on the task. `idea` is the lever of the arm, plus each
-    technique document its hypothesis names (`memory_schema.idea_key`).
+    every run on the task. `idea` is the lever of the arm, plus the
+    technique document of its plan (`memory_schema.idea_key`).
     `dropped`: the idea failed `IDEA_DROP_FAILURES` times on this issue and
     never won on it. A dropped idea has a `dropped_idea` memory record."""
 
@@ -2730,13 +2730,20 @@ class TieCheck(BaseModel):
     (`kiln_harness_tuner.tie`). `technique_id` and `stance` are set before
     the gate decides: the technique document that the build named, and its
     phrase (`keep`, `must_move`, `depends`, or None when code accepts no
-    document for this candidate; `note` says why). `not_worse` and
-    `reasons` are set only when code ran the tie test: after the evidence
-    step chose no winner, for a `keep` candidate."""
+    document for this candidate; `note` says why). `blocked`: why the tie
+    step cannot run for this candidate at this gate (an open owner question
+    on its issue), or "". `gain_unverified`: the reason that the gain test
+    would give "unverified" (too few val items differ). Tie wins: such a
+    candidate is not marked unverified and not ranked on the evidence; the
+    tie test alone judges it. `not_worse` and `reasons` are set only when
+    code ran the tie test: after the evidence step chose no winner, for a
+    `keep` candidate."""
 
     technique_id: str | None = None
     stance: Literal["keep", "must_move", "depends"] | None = None
     note: str = ""
+    blocked: str = ""
+    gain_unverified: str | None = None
     not_worse: bool | None = None
     reasons: list[str] = []
 

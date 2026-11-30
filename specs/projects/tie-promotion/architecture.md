@@ -122,8 +122,16 @@ Under speed and cost `_keep_arm` returns `None` before it reads the build.
 `knowledge_base`.
 
 - `_mark_tie_candidates` runs after `_assemble_val_tables`. It copies each
-  candidate's stance to `table.tie`. The promotion agent then sees it. It
-  skips a merge and the speed and cost objectives.
+  candidate's stance to `table.tie`, and for a `keep` candidate sets
+  `tie.blocked` from `_owner_block` (an open owner question on the smell of
+  its issue, or with no smell). The promotion agent then sees it. It skips
+  a merge and the speed and cost objectives.
+- Tie wins (functional spec 6.1): `_mark_unverified` skips a table for
+  which `_tie_open` holds, and puts the gain test's reason in
+  `tie.gain_unverified`. `_tie_only` tables are left out of the agent's
+  ranking; the all-unverified path runs `_settle_tie` before it returns;
+  the guard after the agent refuses a tie-only winner on the evidence;
+  `_rejection_reason` gives a tie-only loser "unverified".
 - `_settle_tie(ctx, candidates, tables, baseline_rc_id, decision)` is the
   tie step. `_run_promotion_gate` calls it at two places, each before the
   `promotion` event, so one gate still emits one `promotion` event:

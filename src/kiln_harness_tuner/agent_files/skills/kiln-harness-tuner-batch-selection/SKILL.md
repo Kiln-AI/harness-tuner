@@ -563,11 +563,13 @@ issue (`issue_memory_id`), the `idea`, its `failures`, its `wins`, the
 failed arms (`arms`) and `dropped`. Code makes the list from the
 experiment records. Nothing in it comes from val.
 
-- **An idea** is the lever of the arm (its `technique`) plus each technique
-  document of the knowledge skill that its hypothesis names
-  (`techniques/<id>.md`): `prompt`, or `prompt + few-shot-examples`. Two
-  arms on one issue are the same idea when both parts are equal. An arm
-  that names no technique document is the plain use of its lever.
+- **An idea** is the lever of the arm (its `technique`) plus the technique
+  document of the knowledge skill that the arm applies (`work.technique_id`):
+  `prompt`, or `prompt + few-shot-examples`. Two arms on one issue are the
+  same idea when both parts are equal. An arm that names no technique
+  document is the plain use of its lever. An older record with no
+  `technique_id` gets the documents that its hypothesis named
+  (`techniques/<id>.md`).
 - **A failure** is an arm that ended `— REFUTED` or `— NOT LANDED`: a
   train measurement that says the arm did not fix its issue. A `— DEAD
   END` does not count (most are a fault of the build, such as a
@@ -1177,8 +1179,9 @@ Per experiment item:
   `lever_attempts`, and the experiment record's label carries it. Put what
   the build does in the `hypothesis` (the record keeps its first 900
   characters) and in `cohesion_notes`. When the arm applies a technique of
-  the knowledge skill, name its file in the hypothesis
-  (`techniques/<id>.md`), so that the builder opens it. Code
+  the knowledge skill, set **`technique_id`** to its id (its file name
+  without `.md`): the builder opens it, code counts the idea by it, and
+  the gate reads its "If it does not move the evals". Code
   cuts a longer technique on the record, so `lever_attempts` then counts a
   cut name.
   `parent_rc_id` is a rare escape hatch (an experiment that must fork a
