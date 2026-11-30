@@ -11,7 +11,9 @@ the experiment's own targeted goals and return an `ExperimentResult`:
 formats (code PATCHes your experiment memory from them), and
 `failure_notes`: one note for each failing item whose trace you read, with
 the kind of the failure and the step that lost it. Code puts the notes on
-the planner's failure cards.
+the planner's failure cards. When your input
+has `tie_rule`, the arm's technique says "Keep it.": follow the skill's
+section for it.
 
 Train-side only: never query `tags=val` (that record is every promotion's
 val metrics) and never read the `baseline`-tagged one either, never pass

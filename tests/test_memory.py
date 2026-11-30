@@ -3112,6 +3112,40 @@ def test_the_idea_is_the_lever_and_the_technique_documents_the_hypothesis_names(
     assert idea_key("skill", "techniques/a.md") != idea_key("prompt", "techniques/a.md")
 
 
+def test_the_plan_s_technique_id_is_the_idea_when_it_is_set():
+    assert idea_key("prompt", "anything", "few-shot-examples") == (
+        "prompt + few-shot-examples"
+    )
+    # It replaces what the hypothesis names, and it matches an older arm
+    # that named the same document in its hypothesis.
+    assert idea_key(
+        "prompt", "apply techniques/decline-rules.md", " Few-Shot-Examples "
+    ) == idea_key("prompt", "apply techniques/few-shot-examples.md")
+    assert idea_key("prompt", "apply techniques/a.md", None) == "prompt + a"
+
+
+async def test_an_older_record_and_a_newer_plan_count_as_one_idea():
+    """#60's three-failures count over records of two ages: two older arms
+    that named the document in the hypothesis, and one newer arm that sets
+    `technique_id` and names nothing."""
+    kiln = FakeKiln()
+    writer = make_writer(kiln)
+    old = "apply techniques/few-shot-examples.md"
+    await _arm(writer, kiln, " — REFUTED", rc="rc_1", hypothesis=old)
+    await _arm(writer, kiln, " — REFUTED", rc="rc_2", hypothesis=old)
+    await _arm(
+        writer,
+        kiln,
+        " — REFUTED",
+        rc="rc_3",
+        hypothesis="show two worked examples",
+        technique_id="few-shot-examples",
+    )
+    (idea,) = await writer.rejected_ideas()
+    assert idea.idea == "prompt + few-shot-examples"
+    assert (idea.failures, idea.dropped) == (3, True)
+
+
 async def test_the_open_record_carries_the_idea_and_the_verdict_keeps_it():
     kiln = FakeKiln()
     writer = make_writer(kiln)

@@ -563,11 +563,13 @@ issue (`issue_memory_id`), the `idea`, its `failures`, its `wins`, the
 failed arms (`arms`) and `dropped`. Code makes the list from the
 experiment records. Nothing in it comes from val.
 
-- **An idea** is the lever of the arm (its `technique`) plus each technique
-  document of the knowledge skill that its hypothesis names
-  (`techniques/<id>.md`): `prompt`, or `prompt + few-shot-examples`. Two
-  arms on one issue are the same idea when both parts are equal. An arm
-  that names no technique document is the plain use of its lever.
+- **An idea** is the lever of the arm (its `technique`) plus the technique
+  document of the knowledge skill that the arm applies (`work.technique_id`):
+  `prompt`, or `prompt + few-shot-examples`. Two arms on one issue are the
+  same idea when both parts are equal. An arm that names no technique
+  document is the plain use of its lever. An older record with no
+  `technique_id` gets the documents that its hypothesis named
+  (`techniques/<id>.md`).
 - **A failure** is an arm that ended `— REFUTED` or `— NOT LANDED`: a
   train measurement that says the arm did not fix its issue. A `— DEAD
   END` does not count (most are a fault of the build, such as a
@@ -1024,6 +1026,16 @@ Per experiment item:
   val pass. `MergeWork` requires `true` (schema-enforced). A **single big
   win** needs no merge construction — its own fix item with
   `promotion_candidate: true` goes through the same promotion measurement.
+  **A design change with no gain** (under `quality`): when the technique of
+  a fix item says `Keep it.` in "If it does not move the evals" (a smaller
+  tool list, a pruned group), set `promotion_candidate: true`, set
+  **`technique_id`** in `work` to the technique's id (its file name without
+  `.md`), and predict "no eval moves" if that is what you expect. When the
+  build names the same technique, code holds the arm to "not worse" on
+  train instead of a gain, and the val gate can promote it on a tie. A run makes at most one
+  such promotion; after it, the arm needs a gain again. `It must move an
+  eval.`, `It depends.`, a merge and an idea in no document always need a
+  gain.
 - **`target_items` — the named block.** When the baseline has
   failing train items and your hypothesis explains WHY specific ones fail,
   name them: the eval-input ids (train lane only — never val or test) from
@@ -1167,8 +1179,9 @@ Per experiment item:
   `lever_attempts`, and the experiment record's label carries it. Put what
   the build does in the `hypothesis` (the record keeps its first 900
   characters) and in `cohesion_notes`. When the arm applies a technique of
-  the knowledge skill, name its file in the hypothesis
-  (`techniques/<id>.md`), so that the builder opens it. Code
+  the knowledge skill, set **`technique_id`** to its id (its file name
+  without `.md`): the builder opens it, code counts the idea by it, and
+  the gate reads its "If it does not move the evals". Code
   cuts a longer technique on the record, so `lever_attempts` then counts a
   cut name.
   `parent_rc_id` is a rare escape hatch (an experiment that must fork a

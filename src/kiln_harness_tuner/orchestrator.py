@@ -33,6 +33,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import Any, NamedTuple, Protocol
 
+from kiln_harness_tuner import tie
 from kiln_harness_tuner.analysis import (
     BINARY_SCORE_TYPES,
     RATING_SCORE_TYPES,
@@ -114,6 +115,7 @@ from kiln_harness_tuner.memory import (
 )
 from kiln_harness_tuner.memory_feed import MemoryFeed
 from kiln_harness_tuner.memory_schema import (
+    SMELL_TAG_PREFIX,
     RecordKindError,
     ValRejection,
     ValRejectionKind,
@@ -197,6 +199,7 @@ from kiln_harness_tuner.schemas import (
     RejectedIdea,
     ScreenResult,
     TargetBlock,
+    TieCheck,
     TrainDetectability,
     lane_for_source,
 )
@@ -541,6 +544,15 @@ class Ctx:
     baseline_review: bool = False
     reviewed_rc_id: str | None = None
     baseline_reviews: list[BaselineReview] = field(default_factory=list)
+    # Promotion on a tie (`kiln_harness_tuner.tie`). `tie_stances`: run
+    #   config id -> the technique document that its build named, and that
+    #   document's phrase, read by code. `tie_promotions`: the promotions
+    #   on a tie that this run applied (limit `tie.MAX_TIE_PROMOTIONS`).
+    #   `knowledge_base`: the knowledge skill, loaded on first use (False
+    #   when it could not be read).
+    tie_stances: dict[str, tie.TechniqueStance] = field(default_factory=dict)
+    tie_promotions: int = 0
+    knowledge_base: Any = None
     # The questions to the owner (`owner_questions.settle_owner_questions`):
     #   once for each baseline, after the design review. `ask_owner`: the
     #   display that can show them and wait (the terminal app, unless
@@ -1574,6 +1586,7 @@ async def _run_promotion_gate(
     baseline = BaselineRef(rc_id=ctx.memory.baseline_rc_id(record))
     assembly = await _assemble_val_tables(ctx, candidates, baseline.rc_id)
     tables = assembly.tables
+    await _mark_tie_candidates(ctx, candidates, tables)
     # The fill and coverage holes. Read here, before the integrity checks,
     # because a quote block also sets `ineligible`, and a block is a
     # verdict, not a hole.
@@ -1687,6 +1700,11 @@ async def _run_promotion_gate(
                 tables[0].rc_id,
             )
         elif decision is not None:
+            # The gate's last step: with no winner on the evidence, code may
+            # promote a candidate on a tie.
+            decision = await _settle_tie(
+                ctx, candidates, tables, baseline.rc_id, decision
+            )
             ctx.log.event(
                 "promotion",
                 winner_rc_id=decision.winner_rc_id,
@@ -1715,16 +1733,29 @@ async def _run_promotion_gate(
         # targeted val rows show no win and no loss is not ranked, so no
         # agent promotes on one or two items. When none is left, code
         # decides, and no agent session is paid for.
-        ranked = [t for t in tables if t.unverified is None]
+        ranked = [t for t in tables if t.unverified is None and not _tie_only(t)]
         if not ranked:
             decision = unverified_decision(tables)
             ctx.log.event("promotion_rule", decision=decision, unverified=True)
+            # Tie wins: a tie-only candidate is still judged, by the tie test.
+            decision = await _settle_tie(
+                ctx, candidates, tables, baseline.rc_id, decision
+            )
             ctx.log.event(
                 "promotion",
-                winner_rc_id=None,
+                winner_rc_id=decision.winner_rc_id,
                 rationale=decision.rationale,
                 decision=decision,
             )
+            if decision.winner_rc_id is not None and await _apply_checked(
+                ctx, decision, candidates, record, tables
+            ):
+                await _record_rejections(
+                    ctx, candidates, decision, baseline.rc_id, tables, holed
+                )
+                return decision
+            if decision.winner_rc_id is not None:
+                return None
             await _record_rejections(
                 ctx, candidates, decision, baseline.rc_id, tables, holed
             )
@@ -1762,6 +1793,11 @@ async def _run_promotion_gate(
         )
         return None
     decision = decision_result.data
+    # No agent promotes on a tie: whatever the agent returned in these two
+    # fields, its decision rests on the evidence. Then the gate's last step:
+    # with no winner on the evidence, code may promote a candidate on a tie.
+    decision.grounds, decision.technique_id = "evidence", None
+    decision = await _settle_tie(ctx, candidates, tables, baseline.rc_id, decision)
     ctx.log.event(
         "promotion",
         winner_rc_id=decision.winner_rc_id,
@@ -1798,6 +1834,19 @@ async def _run_promotion_gate(
             "promotion blocked: winner %s is ineligible on val coverage — %s",
             decision.winner_rc_id,
             "; ".join(reasons) or "no rows",
+        )
+        return None
+    if (
+        winner_table is not None
+        and decision.grounds == "evidence"
+        and _tie_only(winner_table)
+    ):
+        # A tie-only candidate was not ranked: it cannot win on one or two
+        # val items. Only the tie test can promote it.
+        ctx.log.event(
+            "promotion_blocked",
+            winner_rc_id=decision.winner_rc_id,
+            reasons=[str(winner_table.tie.gain_unverified)],  # type: ignore[union-attr]
         )
         return None
     if winner_table is not None and winner_table.unverified is not None:
@@ -1842,6 +1891,200 @@ async def _run_promotion_gate(
     # PRE-apply rc — what the candidates were actually measured against.
     await _record_rejections(ctx, candidates, decision, baseline.rc_id, tables, holed)
     return decision
+
+
+# ---- Promotion on a tie ----
+
+
+async def _mark_tie_candidates(
+    ctx: Ctx, candidates: list[GateCandidate], tables: list[CandidateValTable]
+) -> None:
+    """Put on each candidate's table the technique document that its build
+    named and that document's phrase (`ctx.tie_stances`, set at the build).
+    The quality objective only, and never a merge: a merge names no
+    technique. For a `keep` candidate, also why the tie step cannot run for
+    it (`_owner_block`). Nothing here is read from val."""
+    if is_efficiency(ctx.objective):
+        return
+    by_rc = {c.rc_id: c for c in candidates}
+    for table in tables:
+        candidate = by_rc.get(table.rc_id)
+        stance = ctx.tie_stances.get(table.rc_id)
+        if candidate is None or stance is None:
+            continue
+        work = getattr(candidate.outcome.item, "work", None)
+        if not isinstance(work, FixWork):
+            continue
+        table.tie = TieCheck(
+            technique_id=stance.technique_id, stance=stance.stance, note=stance.note
+        )
+        if stance.keep:
+            table.tie.blocked = await _owner_block(ctx, work.issue_memory_id)
+
+
+async def _owner_block(ctx: Ctx, issue_id: str) -> str:
+    """Why an open owner question stops a promotion on a tie for an arm on
+    `issue_id`, or "" (`kiln_harness_tuner.owner_questions`). A tie gives no
+    evidence, and a run must not settle the owner's policy without the
+    owner: an arm that picks which of two texts wins can tie on the evals.
+
+    An open question blocks when its smell is the smell of the issue (the
+    issue's `smell_<id>` tag), and also when it names no smell, because code
+    cannot rule out a link. An issue that cannot be read blocks too."""
+    open_questions = [d for d in ctx.owner_decisions if d.status == "open"]
+    if not open_questions:
+        return ""
+    try:
+        issue = await ctx.memory._get_issue(issue_id)
+    except Exception as exc:  # noqa: BLE001 — not known: the conservative side
+        return f"the issue {issue_id} could not be read ({str(exc)[:120]})"
+    smells = {
+        t[len(SMELL_TAG_PREFIX) :] for t in issue.tags if t.startswith(SMELL_TAG_PREFIX)
+    }
+    for d in open_questions:
+        if d.question.smell is None or d.question.smell in smells:
+            return (
+                f"an owner question is open ({d.memory_id or 'not recorded'}:"
+                f" {d.question.question[:120]}); a tie does not settle the"
+                " owner's policy"
+            )
+    return ""
+
+
+def _tie_open(ctx: Ctx, table: CandidateValTable) -> bool:
+    """The tie step can still judge this candidate at this gate: its
+    technique says "Keep it.", nothing blocks it, and the run has not used
+    its promotions on a tie. Tie wins: such a candidate is judged by the tie
+    test, never marked unverified."""
+    return (
+        table.tie is not None
+        and table.tie.stance == "keep"
+        and not table.tie.blocked
+        and ctx.tie_promotions < tie.MAX_TIE_PROMOTIONS
+    )
+
+
+def _tie_only(table: CandidateValTable) -> bool:
+    """A `keep` candidate that the gain test cannot judge (too few val items
+    differ): the tie test alone decides it, so no agent ranks it and no
+    winner on the evidence can be this one."""
+    return table.tie is not None and table.tie.gain_unverified is not None
+
+
+async def _settle_tie(
+    ctx: Ctx,
+    candidates: list[GateCandidate],
+    tables: list[CandidateValTable],
+    baseline_rc_id: str,
+    decision: PromotionDecision,
+) -> PromotionDecision:
+    """The gate's last step under the quality objective: knowledge settles a
+    tie, never a loss (`kiln_harness_tuner.tie`).
+
+    It runs only when the evidence step — the code rule or the promotion
+    agent — chose NO winner and did not hold the gate on a constraint. Then
+    a candidate whose technique document says "Keep it." is promoted when
+    code shows that it is not worse than the baseline:
+
+    1. on quality, from its val table (`tie.quality_reasons`): a whole and
+       clean table, no row down significantly, no row over its noise
+       allowance, pooled net items at least zero;
+    2. on cost and on latency, from one paired drive pass on a fixed val
+       sample (`_speed_val_pass`, the pass of the speed objective), paid
+       only for the candidates that passed 1 (`tie.metric_reasons`).
+
+    Code decides all of it. The run applies at most
+    `tie.MAX_TIE_PROMOTIONS` such promotions. Returns the decision to apply:
+    the tie decision (`grounds="design"`), or the one it was given."""
+    if (
+        decision.winner_rc_id is not None
+        or decision.blocked_on is not None
+        or is_efficiency(ctx.objective)
+    ):
+        return decision
+    keep = [t for t in tables if t.tie is not None and t.tie.stance == "keep"]
+    if not keep:
+        return decision
+    used_up = ctx.tie_promotions >= tie.MAX_TIE_PROMOTIONS
+    weights = await eval_weights(ctx)
+    passing: list[CandidateValTable] = []
+    for table in keep:
+        assert table.tie is not None
+        if used_up:
+            table.tie.reasons = [
+                f"the run already made {ctx.tie_promotions} promotion(s) on a"
+                f" tie (the limit is {tie.MAX_TIE_PROMOTIONS})"
+            ]
+            continue
+        if table.tie.blocked:
+            table.tie.reasons = [table.tie.blocked]
+            continue
+        table.tie.reasons = tie.quality_reasons(table, weights, ctx.train_noise)
+        if not table.tie.reasons:
+            passing.append(table)
+    if passing:
+        await _speed_val_pass(ctx, passing, baseline_rc_id)
+        for table in passing:
+            assert table.tie is not None
+            table.tie.reasons = tie.metric_reasons(
+                "cost", table.cost
+            ) + tie.metric_reasons("latency", table.latency)
+        passing = [t for t in passing if t.tie is not None and not t.tie.reasons]
+    for table in keep:
+        assert table.tie is not None
+        table.tie.not_worse = not table.tie.reasons
+        verdict = "not worse" if table.tie.not_worse else "no tie"
+        ctx.log.event(
+            "tie_check",
+            rc_id=table.rc_id,
+            technique_id=table.tie.technique_id,
+            not_worse=table.tie.not_worse,
+            reasons=list(table.tie.reasons),
+            line=f"tie check {table.rc_id} ({table.tie.technique_id}): {verdict}"
+            + (f" — {'; '.join(table.tie.reasons)}" if table.tie.reasons else ""),
+        )
+    # The tables changed (the test's result, the paired pass): the val
+    # readers and the wave log get the final ones.
+    write_val_summary(ctx, tables)
+    _emit_val_tables(ctx, baseline_rc_id, tables)
+    if not passing:
+        return decision
+    winner = tie.pick_winner(passing, weights)
+    assert winner.tie is not None and winner.tie.technique_id is not None
+    issues = await ctx.memory.issues_by_eval()
+    tie_decision = PromotionDecision(
+        winner_rc_id=winner.rc_id,
+        winner_experiment_memory_id=winner.experiment_memory_id,
+        rationale=tie.rationale(
+            winner,
+            winner.tie.technique_id,
+            weights,
+            evidence_rationale=decision.rationale,
+            passed=[t.rc_id for t in passing],
+        ),
+        # A row that slipped inside its allowance still flags its issue, as
+        # the single-candidate rule does (metric-free).
+        regressed_issues=[
+            RegressedIssue(
+                issue_memory_id=issue_id,
+                note=f"nominal val slip on {r.eval_id}/{r.score_key}: {r.delta:+.3f}",
+            )
+            for r in winner.per_eval
+            if r.delta < 0
+            for issue_id in issues.get(r.eval_id, [])
+        ],
+        grounds="design",
+        technique_id=winner.tie.technique_id,
+    )
+    ctx.log.event(
+        "tie_promotion",
+        rc_id=winner.rc_id,
+        technique_id=winner.tie.technique_id,
+        evidence_rationale=decision.rationale,
+        line=f"promotion on a tie: {winner.rc_id} — technique"
+        f" {winner.tie.technique_id} says 'Keep it.', and val shows no loss",
+    )
+    return tie_decision
 
 
 # ---- Reward-hacking checks at the gate ----
@@ -2423,11 +2666,18 @@ def _mark_unverified(
         return
     target_ids = {c.rc_id: _target_eval_ids(c) for c in candidates}
     for table in tables:
-        table.unverified = (
+        thin = (
             None
             if table.rc_id in holed
             else gate_unverified(table, target_ids.get(table.rc_id, ()))
         )
+        if table.tie is not None and _tie_open(ctx, table):
+            # Tie wins: a "Keep it." candidate is judged by the tie test, not
+            # by the gain test. It is not unverified; it is tie-only.
+            table.tie.gain_unverified = thin
+            table.unverified = None
+            continue
+        table.unverified = thin
     marked = {t.rc_id: t.unverified for t in tables if t.unverified is not None}
     if marked:
         write_val_summary(ctx, tables)
@@ -2441,7 +2691,10 @@ def unverified_decision(tables: list[CandidateValTable]) -> PromotionDecision:
         winner_rc_id=None,
         winner_experiment_memory_id=None,
         rationale="code rule: no winner — "
-        + " | ".join(f"{t.rc_id}: {t.unverified}" for t in tables)
+        + " | ".join(
+            f"{t.rc_id}: {t.unverified or (t.tie.gain_unverified if t.tie else None)}"
+            for t in tables
+        )
         + ".",
         regressed_issues=[],
     )
@@ -3868,7 +4121,7 @@ def _flag_dropped_ideas(
         work = getattr(item, "work", None)
         if not isinstance(work, FixWork) or work.existing_rc_id:
             continue
-        idea = idea_key(work.technique, work.hypothesis)
+        idea = idea_key(work.technique, work.hypothesis, work.technique_id)
         if (work.issue_memory_id, idea) in dropped:
             ctx.log.event(
                 "dropped_idea_planned",
@@ -4001,6 +4254,8 @@ async def _apply_promotion(
     await _promotion_write(
         ctx, lambda: ctx.memory.promote(decision, winner_label, record)
     )
+    if decision.grounds == "design":
+        ctx.tie_promotions += 1  # the pointer moved: the run's limit counts it
     # (a2) the `val` stats record — the ONLY val-metrics memory write.
     # Same 3-call/20s ladder as every other apply write, but exhaustion LOGS
     # AND CONTINUES rather than propagating: this is reporting, and a
@@ -4028,7 +4283,9 @@ async def _apply_promotion(
     # line instead ("FIXED:" and "still repros" cannot
     # coexist); then the metric-free regression flags for the rest.
     citation = f"{decision.winner_rc_id}, {winner_label}"
-    landed = _landed_issue_ids(winner)
+    # On design grounds (a tie) val confirmed no fix, so no issue is closed:
+    # a false `FIXED:` hides an open issue from every later planner.
+    landed = [] if decision.grounds == "design" else _landed_issue_ids(winner)
     regressed_ids = {r.issue_memory_id for r in decision.regressed_issues}
     for issue_id in landed:
         if issue_id in regressed_ids:
@@ -4124,11 +4381,23 @@ def _rejection_reason(
     left were passed over for it. With no winner, the candidate's own val
     table gives the reason (`val_rejection_reason`). An unverified
     candidate was never ranked against the winner: its reason is
-    "unverified" either way."""
+    "unverified" either way.
+
+    A winner on a tie (`grounds == "design"`) won only after the evidence
+    step had chosen no winner. So a candidate that was not also "not worse"
+    lost on its own numbers: its table gives the reason, as with no
+    winner. Only a candidate that also passed the tie test was passed over."""
     table = next((t for t in tables if t.rc_id == candidate.rc_id), None)
     if table is not None and table.unverified is not None:
         return ValRejection(ValRejectionKind.UNVERIFIED)
-    if decision.winner_rc_id is not None:
+    if table is not None and _tie_only(table) and not table.tie.not_worse:  # type: ignore[union-attr]
+        # The gain test could not judge it, and the tie test did not keep it
+        # (or did not run): "unverified", as for any candidate this thin.
+        return ValRejection(ValRejectionKind.UNVERIFIED)
+    passed_tie = table is not None and table.tie is not None and table.tie.not_worse
+    if decision.winner_rc_id is not None and (
+        decision.grounds != "design" or passed_tie
+    ):
         return ValRejection(
             ValRejectionKind.PASSED_OVER, promoted_rc_id=decision.winner_rc_id
         )

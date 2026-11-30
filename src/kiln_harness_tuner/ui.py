@@ -350,6 +350,9 @@ SETUP_LINE_EVENTS = frozenset(
         "defect_guard",
         # Each design review of a baseline.
         "baseline_review",
+        # Promotion on a tie: the test of each candidate, and the promotion.
+        "tie_check",
+        "tie_promotion",
         # The questions to the owner, and what the run holds for each.
         "owner_questions",
         # The check of the spread of labels: a line only for a collapsed

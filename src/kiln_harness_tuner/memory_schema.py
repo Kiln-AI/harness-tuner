@@ -1165,21 +1165,34 @@ IDEA_MAX_CHARS = 200
 _TECHNIQUE_REF_RE = re.compile(r"techniques/([a-z0-9][a-z0-9-]*)")
 
 
-def idea_key(technique: str, hypothesis: str | None = None) -> str:
+def idea_key(
+    technique: str,
+    hypothesis: str | None = None,
+    technique_id: str | None = None,
+) -> str:
     """The key of "the same idea" on one issue, so that code can count it.
 
     It is the lever (the arm's `technique`, lower case, one line), plus the
-    id of each technique document of the knowledge skill that the
-    hypothesis names (`techniques/<id>.md`), sorted: `prompt`, or
-    `prompt + few-shot-examples`. Two arms on one issue are the same idea
-    when they use the same lever and name the same technique documents. An
-    arm that names no technique document is the plain use of its lever.
+    technique document of the knowledge skill that the plan applies:
+    `prompt`, or `prompt + few-shot-examples`. The document is the plan's
+    `technique_id` when it is set. Else, for a plan or a record from before
+    that field, it is each document that the hypothesis names
+    (`techniques/<id>.md`), sorted. So an older arm that named
+    `techniques/few-shot-examples.md` and a newer arm with that
+    `technique_id` are one idea. Two arms on one issue are the same idea
+    when they use the same lever and the same technique documents. An arm
+    that names no technique document is the plain use of its lever.
 
     The key is read from what the planner already writes. It does not read
     the meaning of a hypothesis: two different prompt changes that name no
     technique document are one idea."""
     lever = technique_label(technique).casefold()
-    named = sorted(set(_TECHNIQUE_REF_RE.findall((hypothesis or "").casefold())))
+    planned = (technique_id or "").strip().casefold()
+    named = (
+        [planned]
+        if planned
+        else sorted(set(_TECHNIQUE_REF_RE.findall((hypothesis or "").casefold())))
+    )
     return clamp(" + ".join([lever, *named]), IDEA_MAX_CHARS)
 
 
@@ -1208,7 +1221,7 @@ class DroppedIdea:
     RULE = (
         f"code drops an idea for an issue after {IDEA_DROP_FAILURES} failed arms"
         " and no win. A failed arm ends REFUTED or NOT LANDED. The idea is"
-        " the lever and the technique documents the hypothesis names."
+        " the lever and the technique document that the plan applies."
     )
 
     @property
@@ -1281,6 +1294,7 @@ class FixOpening:
     technique: str
     head_to_head_group: str | None = None
     reused_rc_id: str | None = None  # measures a prior run's built rc
+    technique_id: str | None = None  # the plan's technique document
     wildcard: bool = False  # the wave's out-of-the-box arm
     # The plan's item-level prediction (train ids): the items the change
     #   should fix, and the items the parent passes that it could break.
@@ -1300,7 +1314,7 @@ class FixOpening:
             ("eval", head_value(self.eval_id, HEAD_ID_MAX_CHARS)),
             ("issue", head_value(self.issue_id, HEAD_ID_MAX_CHARS)),
             ("technique", technique_label(self.technique)),
-            ("idea", idea_key(self.technique, self.hypothesis)),
+            ("idea", idea_key(self.technique, self.hypothesis, self.technique_id)),
         ]
         for key, ids in (
             ("target items", self.target_items),
