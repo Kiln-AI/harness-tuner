@@ -79,7 +79,8 @@ flowchart TD
     F -- yes --> G[Opening screen: lower thinking levels]
     F -- no --> S
     G --> S["Design review, once for each baseline: code detectors, then a review session"]
-    S --> H[Wave: the planner reads memory and plans]
+    S --> Q["Questions to the owner: asked before wave 1 when the app can ask"]
+    Q --> H[Wave: the planner reads memory and plans]
     H --> I{"Plan asks for a screen?"}
     I -- yes --> J["Screening round: timing pairs, judged items, stop rules"]
     J --> H
@@ -134,13 +135,19 @@ flowchart TD
    that returns very large results. It is true whether an eval passes or
    fails.
    1. The **smell detectors** in code read the baseline's prompt, skills and
-      tool definitions, and state facts: for example, "The system prompt
-      has 240,000 characters. The reference is 200,000." They cost nothing.
+      tool definitions, and the counts of its stored train runs. They state
+      facts: for example, "The system prompt has 240,000 characters. The
+      reference is 200,000." They cost nothing: the train runs are the
+      ones that the baseline's measurement already made.
    2. One **design review** session reads the smell documents, the
       baseline's harness and a fixed sample of its train traces. It names
       the smells that it finds, with evidence, and says whether each code
       detection holds. It reads train only, and writes nothing. Code writes
       one `smell` issue for each finding.
+   3. After a promotion, code closes each smell issue of an earlier
+      baseline that the new baseline no longer shows. A detector decides
+      for a smell that only code detects. The design review decides for a
+      smell that needs a reader: it reads the earlier issue again.
 
    A review that fails, or that `--no-design-review` turns off, does not
    stop the run: the planner still gets the code detections. No review runs
@@ -148,9 +155,20 @@ flowchart TD
    "Design review complete: 2 possible issues flagged (very long prompt,
    fixed call chain)." The report's `## Design review` section gives the
    details.
+
+   Then the **questions to the owner**: what only the owner can decide,
+   such as which of two conflicting requirements wins. The design review
+   writes them, each with two to four options and a default, the option
+   that changes least. Before wave 1, the app shows the open ones, one at a
+   time, with "Other" for an answer in your own words, and waits up to 10
+   minutes. A run with no app, or with `--no-interaction`, does not wait:
+   each question takes its default. Each question and its answer stay in
+   memory, so the next run on the task asks only what is still open. The
+   report's `## Questions for the owner (code-computed)` section lists them.
 2. **Plan.** The planner agent reads memory: the issues (the smell issues
    too), the earlier results, the dead ends, the lessons and the open
-   questions. It also gets the code detections. It reads the **knowledge
+   questions. It also gets the code detections, and the owner's answers
+   next to the guidance. It reads the **knowledge
    system**, a skill of general knowledge about what to try: each smell
    document links its remedies, and a playbook gives, for one class of
    failure or one goal, an ordered list of techniques, each with its
@@ -169,17 +187,21 @@ flowchart TD
       model swap where one is allowed. It reads the technique that the planner named, in the
       knowledge system. It stamps the provenance and
       smoke-tests the config. It stops before any result exists.
-   2. Two text checks run before any money is spent on measurement:
+   2. Three checks of the text run before any money is spent on measurement:
       - The **generality check** looks for text that copies train items, first
-        in code (an exact-text search) and then in a review session.
+        in code (an exact-text search of the train items, and of the parent's
+        train traces) and then in a review session.
       - The **judge-copy check** looks for a run of 8 or more words that the
         candidate's whole prompt, input transform, skills or code tools
         share with a judge
         prompt, an eval spec or an eval description. It reads the whole text,
         so a phrase inherited from a parent is caught too. Text that the
         baseline or the task instructions already have is allowed.
+      - The **growth limit** compares the size of the candidate's whole text
+        with its parent's. A build that adds more than 200,000 characters in
+        one change is over the limit.
 
-      A hit in either check gets one rebuild, with the findings. A second hit
+      A hit in any check gets one rebuild, with the findings. A second hit
       ends the item.
    3. **Measurement on train.** Code judges the config in chunks of 12 items,
       up to the whole train split, and checks the stop rules after each chunk.
@@ -217,6 +239,13 @@ flowchart TD
       gate of one run, code rejects it. A gate where every hole is on the
       baseline side does not count, until the baseline itself has holes at
       two gates of the run. From then on, these holes count too.
+   4. Under `quality`, when step 3 chose no winner: code tests each candidate
+      whose technique document says `Keep it.` for a tie. It must be not
+      worse on every eval (no eval down significantly, no eval down by more
+      than the noise that the run measured, net items at zero or above), and
+      not worse on cost and latency (a paired drive pass on a val sample).
+      One that passes becomes the baseline "on design grounds". A run makes
+      at most one such promotion, and it closes no issue.
 6. **The next wave** starts from the baseline, which can now be new. A new
    baseline gets its own smell step.
 
@@ -246,8 +275,8 @@ Every candidate goes through one measurement engine, in chunks.
 ### 4. Memory
 
 The loop keeps its state in Kiln memory records in the project: issues,
-experiments, screen results, dead ends, lessons, blockers, open questions and
-the baseline lineage. A new run's planner reads them, so it does not try a
+experiments, screen results, dead ends, lessons, blockers, open questions,
+defects outside the harness and the baseline lineage. A new run's planner reads them, so it does not try a
 known dead end again. A run does not resume in the middle. A restart repeats
 the setup steps and the opening screen.
 
@@ -269,7 +298,12 @@ fallback report with no agent; an interrupt writes none. Code adds tables to
 each report, among them the smells of each baseline: the code detections and
 the review's findings. When the run created a sub-agent (a second agent
 that yours calls as a tool), code also lists each one: its tool, its task,
-its model, and whether the final baseline uses it. Code saves the report to
+its model, and whether the final baseline uses it. When an agent found a
+defect that no change to the
+harness can fix (a tool that returns wrong data, stale data, a quota), code
+adds a "Fix elsewhere" section: the tool or the source, the train items
+that show the defect, and what was seen. Fix it outside the tuner, then
+mark its memory record as resolved, as the section says. Code saves the report to
 `~/.kiln_ai/harness_tuner/reports/kiln-harness-tuner-<run id>.md` by default.
 The run prints the path when it ends. The state folder holds all
 of a run's files
@@ -308,15 +342,28 @@ The goal is higher eval scores.
     out of 4 does not stop a candidate;
   - `targets`: an item that the planner named still fails after the first
     chunk.
+- **Graded predictions.** A plan can name the train items that a change
+  should fix and the train items that it could break. After the train
+  measurement, code grades them and applies the fix check: every target
+  item passes, and the items that passed and now fail are not clearly more
+  than noise explains. The result goes on the experiment record, to the
+  analysis, to the next plan and into the report. It is a flag, not a stop
+  rule: it never decides a verdict.
 - **Promotion.** With one candidate, a code rule decides. No eval may go down
   beyond doubt (its interval wholly below zero). At least one target eval must
   go up beyond doubt (significant, or its interval wholly above zero). A small
   rise with an interval that crosses zero does not promote alone. With two or
   more candidates, a `promote_best` agent ranks them on the code's table.
+  When nothing wins, a candidate whose technique says `Keep it.` can win on
+  a tie (step 4 of the gate above). Such an arm is not held to a gain on
+  train either: its stop rules have no `futility` and no `residual`, and
+  its train rule is "not worse".
 - **Thin evidence.** On train and at the gate, a result on fewer than 3
   items that differ between the two sides is neither a win nor a loss. The
   arm ends `— UNVERIFIED`, or the gate gives "unverified at val". The idea
-  is untested at that size, not disproven.
+  is untested at that size, not disproven. A candidate whose technique
+  says `Keep it.` is the exception ("tie wins"): the tie test judges it,
+  so it is never unverified while the tie step can run for it.
 - **The limit to know.** When the baseline already passes almost every train
   item, there is nothing to fix, and the detectability check says so before
   the run spends money.

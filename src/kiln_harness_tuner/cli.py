@@ -54,6 +54,7 @@ from kiln_harness_tuner.dispatch.claude_cli import (
 )
 from kiln_harness_tuner.dispatch.codex_cli import CodexCliDispatcher
 from kiln_harness_tuner.dispatch.opencode_cli import OpenCodeCliDispatcher
+from kiln_harness_tuner.dispatch.run_fence import denied_trace_reads, read_rule
 from kiln_harness_tuner.gateway.hook import MCP_MATCHER, SKILL_INSTALLER_TOOLS
 from kiln_harness_tuner.gateway.hook import hook_command as gateway_hook_command
 from kiln_harness_tuner.gateway.ops import (
@@ -129,6 +130,7 @@ from kiln_harness_tuner.orchestrator import (
     SpendMeter,
     orchestrate,
 )
+from kiln_harness_tuner.owner_questions import OwnerAsker
 from kiln_harness_tuner.paths import (
     StateHomeError,
     StatePaths,
@@ -942,6 +944,7 @@ RUN_DIR_ENTRIES = (
     "train_set.json",
     "gateway_created.jsonl",
     "gateway_memory.jsonl",
+    "failure_notes.jsonl",
     "val_summary.json",
     "model_policy.json",
     RESTRICTIONS_FILE,
@@ -1244,6 +1247,13 @@ def render_run_configs(
             per_role["permissions"]["allow"].append(
                 f"Read(//{str(traces_root).lstrip('/')}/**)"
             )
+        if denied := denied_trace_reads(run_dir, role):
+            # The expected-output files. A permission deny beats the allow
+            # above, for Read, Grep and Glob. The role gets no Bash: the bare
+            # `Bash` deny removes the tool (and `claude_cli` does not allow
+            # it). The sandbox `denyRead` is one more layer.
+            per_role["permissions"]["deny"] += ["Bash", *map(read_rule, denied)]
+            per_role["sandbox"]["filesystem"]["denyRead"] += map(str, denied)
         (run_dir / f"settings.{role}.json").write_text(
             json.dumps(per_role, indent=2, ensure_ascii=False) + "\n"
         )
@@ -1517,7 +1527,10 @@ RunStarted = Callable[[asyncio.AbstractEventLoop, asyncio.Task[Any]], None]
 
 
 async def _run(
-    args: argparse.Namespace, *, display: DisplayFactory | None = None
+    args: argparse.Namespace,
+    *,
+    display: DisplayFactory | None = None,
+    ask_owner: OwnerAsker | None = None,
 ) -> str:
     try:
         agent_cli = parse_agent_cli(args.agent_cli)
@@ -1656,6 +1669,10 @@ async def _run(
             )
             ctx.restrictions = restrictions
             ctx.model_restrictions = model_restrictions
+            # The display that can ask the owner a question and wait: the
+            # app, in an interactive run. None: the run records each
+            # question as open and takes its default.
+            ctx.ask_owner = ask_owner
             _RUN_PROGRESS.spend = ctx.spend
             # The tracker MUST share Ctx.clock's domain — run_start's monotonic
             # `deadline` is compared against the tracker's clock.
@@ -1718,6 +1735,7 @@ async def _run_with_signals(
     *,
     display: DisplayFactory | None = None,
     on_started: RunStarted | None = None,
+    ask_owner: OwnerAsker | None = None,
 ) -> str:
     """`_run`, with SIGTERM and SIGHUP handled like Ctrl-C: cancel the main
     task so every `finally` runs — children killed by group, server jobs
@@ -1726,9 +1744,9 @@ async def _run_with_signals(
     terminal terminated Python outright and left every `claude -p` child
     running to its own 30-minute cap.
 
-    `display` goes to `_run`. `on_started` gets the run's loop and main task
-    before the run starts, for a caller on another thread that must cancel
-    it: off the main thread no signal handler installs, so that caller
+    `display` and `ask_owner` go to `_run`. `on_started` gets the run's loop
+    and main task before the run starts, for a caller on another thread that
+    must cancel it: off the main thread no signal handler installs, so that caller
     records the signal in `_stopped_by` and cancels the task itself."""
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
@@ -1754,7 +1772,7 @@ async def _run_with_signals(
                 loop.add_signal_handler(sig, on_stop, sig)
                 installed.append(sig)
     try:
-        return await _run(args, display=display)
+        return await _run(args, display=display, ask_owner=ask_owner)
     finally:
         for sig in installed:
             with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):

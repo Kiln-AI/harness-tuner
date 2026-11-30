@@ -70,6 +70,18 @@ dropped items. When code drops every item of a plan, the planner plans that
 wave once more. An issue that no eval measures is then left alone. The report's "Issues with no eval" section names it, so that
 you can create its eval in the Kiln app.
 
+**The loop does not fix a defect outside the harness, and does not check
+that one is gone.** When a tool returns wrong data, its data is stale, or a
+quota stops it, the planner or the analyzer records it, and the report's
+"Fix elsewhere" section names it. Code keeps the train items that cannot
+pass out of the targets of later experiments, in this run and in later
+runs, until you mark the record as resolved (`RESOLVED: ` at the start of
+its overview) or delete it. The tuner does not test that the tool works
+again. Those items stay in every measurement, so an eval with many of them
+shows less of an arm's effect, and an arm can stop early because of them.
+The record is one agent's reading of the traces, not a measurement: read
+the traces that it names before you act on it.
+
 **The loop never reads test.** That is deliberate — it is how the number you
 ship on stays one the loop did not optimize against — but it means the loop
 cannot tell you that number. You take it yourself, outside the loop.
@@ -122,6 +134,13 @@ and only when every copied row names the baseline's own scored task run;
 a legacy judge config and a code eval report no judge noise. The sample and
 the clone are taken on the run's first baseline and are not measured again
 after a promotion.
+
+**A repeat is one more sample, not a verdict.** A `repeat` item measures a
+run config a second time and counts the items that changed. Two runs show
+that the noise exists, not its exact size. No rule of the loop reads a
+repeat: a planner or an analyst reads it, and the comparisons and the val
+gate still use the first measurement. A repeat does not re-judge stored
+outputs alone, so it does not separate the judge's noise from the agent's.
 
 **Custom score types have no statistics operation, no normalization
 domain and no pass line.** The three sites raise in `analysis.py`
@@ -187,6 +206,32 @@ doubt. Read a quality promotion as "no clear loss", never as "no loss".
 Under `speed` and `cost`, quality must be equal or better: the net items
 over all evals, weighted by eval priority, must be zero or more. So this
 drop of 7 items is refused, unless other evals gain at least as much.
+
+**A promotion on a tie is "no clear loss" too.** Under `quality`, a
+candidate whose technique says `Keep it.` can be promoted with no gain
+(`specs/projects/tie-promotion/`). The owner's choice is "tie wins": such a
+candidate is judged by the tie test ("not worse"), not by the gain test.
+So the thin-evidence rule below does not stop it: with fewer than 3 val
+items that differ, it is not "unverified at val", and no agent ranks it.
+It is promoted only when all of these hold: the plan and the build name the
+same `Keep it.` technique; the evidence step chose no other winner; no
+owner question is open on the smell of its issue (or with no smell, which
+code cannot link); and the run has not made a promotion on a tie yet. A
+run makes at most one. Code needs net items at zero or above,
+no eval down significantly, and no eval down by more than the noise that
+`--noise-check` measured on it. Without a noise check, no eval may lose
+an item. Cost and latency must not be clearly worse on a paired val sample
+of up to 30 items, with a median ratio of at most 1.03. On about 150 items
+this cannot rule out a loss of a few points on one eval that a gain on
+another eval pays for. So a run makes at most one such promotion, and the
+report marks it "on design grounds". A task with no drivable val input
+has no paired pass, so it is never promoted on a tie. The planner names the
+technique before the build, and the build must name the same one; that
+does not prove that the change follows the technique. Only a
+fix arm can be: a merge, an idea in no technique document, and a technique
+that says `It depends.` need a gain. A `Keep it.` candidate that an open
+owner question blocks, or that comes after the limit, is judged as any
+other candidate, and can be "unverified".
 
 **A real gain on one or two items is never promoted.** The loop makes no
 decision on fewer than 3 items that differ between the two sides
@@ -287,7 +332,9 @@ answer is judged only for having an `Integrity:` line.
 text the baseline already carries into a `baseline_audit` issue that asks
 for a scrub. The promotion gate promotes a score gain on val, and a scrub
 can hold the score or lower it: where the copied data helped, it was
-helping. A scrub arm on its own may then never be promoted. The issue tells
+helping. A scrub arm on its own may then never be promoted: a scrub is not
+a technique that says `Keep it.`, so the tie rule does not apply to it.
+The issue tells
 the planner to put the scrub into an arm that rewrites the same text for a
 real fix; failing that, the operator applies the scrub to the baseline by
 hand.
@@ -298,7 +345,8 @@ what keeps a run honest is that val and test stay out of reach, and they
 do. The cost is a higher pull toward memorising: a build can copy an
 expected value as well as an input. Three filters stand against it, in
 order: the exact-match pre-check (code, every train item, verbatim copies
-only), the generality review (a model, a sample of 12 items, paraphrase
+only; with it, the trace-copy pre-check, on the parent's train traces),
+the generality review (a model, a sample of 12 items, paraphrase
 too), and the val gate. A paraphrased copy of an item outside the review's
 sample passes the first two; the val gate is then what stops it gaining
 anything.
@@ -490,9 +538,11 @@ Nothing notices when the server moves past it.
   result, so a measured item is never re-measured to second-guess its score.
   Sampling noise is handled by the paired statistics *across* items. Errored
   items are different: they store no row, so the retry re-runs exactly them.
-  The one exception is opt-in and measures noise only: `--noise-check N`
-  re-drives and re-judges N train items per eval before wave 1, on a clone
-  and a copy, and no comparison ever reads those rows.
+  Two exceptions measure noise only, and no comparison ever reads their
+  rows: `--noise-check N` re-drives and re-judges N train items per eval
+  before wave 1, on a clone and a copy; and a `repeat` item, which the
+  planner plans, drives and judges a run config's train items again on a
+  clone.
 
 ## Costs
 

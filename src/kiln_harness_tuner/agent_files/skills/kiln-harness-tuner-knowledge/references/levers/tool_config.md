@@ -56,10 +56,13 @@ Rules of the object:
 
 ## Limits
 
-- This lever attaches only what exists. The tuner cannot connect an MCP
-  server, and it cannot create a RAG config. It can create a Kiln task
-  tool with the task that it calls: that is the lever
-  [sub_agent](sub_agent.md).
+- This lever attaches or drops only what exists. It cannot connect an MCP
+  server. Two other levers create what this one can attach: a Kiln task
+  tool with the task it calls is the lever [sub_agent](sub_agent.md), and a
+  RAG config is the lever [rag](rag.md).
+- The documents of a RAG config are checked for the inputs of eval items:
+  the gateway refuses a config whose documents hold one, under this lever
+  too.
 - When a dropped tool is still named in the prompt or in an attached
   skill, the text points at nothing. Code looks for such names after the
   build (the reference check). The build searches the text for the name

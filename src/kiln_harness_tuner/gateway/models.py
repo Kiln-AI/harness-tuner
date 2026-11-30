@@ -13,7 +13,14 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal, TypeVar
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from kiln_harness_tuner.input_transform import TEMPLATE_MAX_CHARS
 from kiln_harness_tuner.kiln_names import kiln_name
@@ -351,6 +358,73 @@ class TrainResults(Out):
     traces_dir: str | None = None
 
 
+class MatchingSuccess(Out):
+    """A train item of the same kind that the same run config PASSES on the
+    same eval. `match` says in what way it is of the same kind: the same
+    expected output, shared tags, or the closest input."""
+
+    item_id: str
+    match: str
+    input: str | None = None  # the first part
+    output: str | None = None  # the first part
+    trace_path: str | None = None
+
+
+class FailureCard(Out):
+    """One train item that a run config fails on an eval. Code makes the
+    input, the output, the expected output, the judge's reason and the
+    matching success. `failure_kind`, `lost_at` and `failure_pattern` come
+    from a reader's note (the analyzer or the planner): they are null while
+    no one has read the trace. Each text is its first part only: `clipped`
+    names the texts that are cut, and the trace file has all of them."""
+
+    item_id: str
+    scores: dict[str, float | None] = {}
+    failed_scores: list[str] = []
+    input: str | None = None
+    output: str | None = None
+    expected: str | None = None  # the reference, as JSON text
+    judge_reason: str | None = None
+    clipped: list[str] = []
+    # The reader's parts.
+    failure_kind: str | None = None
+    lost_at: str | None = None  # the step that lost it
+    failure_pattern: str | None = None
+    read_by: str | None = None  # the role that read the trace
+    # The run config whose trace the reader read. When it is not the run
+    # config of this card, the note is about the same item on another one.
+    read_on_run_config_id: str | None = None
+    matching_success: MatchingSuccess | None = None
+    trace_path: str | None = None
+    trace_summary: str | None = None
+    # The open `external_defect` records that name this item: a defect
+    #   outside the harness (a broken tool, stale data, a quota).
+    #   `blocked_by_defect`: one of them says that no harness change can
+    #   make this item pass, so it is not a target for a fix arm.
+    defect_ids: list[str] = []
+    blocked_by_defect: bool = False
+
+
+class FailureCards(Out):
+    """One page of failure cards. `kinds` counts every failing train item
+    by its `failure_kind`, with `unread` for an item with no note."""
+
+    eval_id: str
+    eval_config_id: str
+    run_config_id: str
+    cards: list[FailureCard] = []
+    failed: int = 0  # failing train items, on every page
+    passed: int = 0
+    unscored: int = 0  # skipped, or no score that code can read as pass/fail
+    dropped: int = 0  # rows not provably train, never shown
+    kinds: dict[str, int] = {}
+    not_failed: list[str] = []  # asked for by id, and not failing
+    total: int = 0  # the cards that match the request, on every page
+    offset: int = 0
+    next_offset: int | None = None
+    traces_dir: str | None = None
+
+
 class Usage(Out):
     input_tokens: int | None = None
     output_tokens: int | None = None
@@ -456,6 +530,23 @@ class MemorySummary(Out):
     scopes: list[dict[str, Any]] = []
 
 
+class ExternalDefectRecorded(Out):
+    """The defect record after the write. `merged` is true when an open
+    record of the same source and kind was there: the report was added to
+    it, and `item_ids` and `blocked_item_ids` are the record's joined
+    lists."""
+
+    id: str | None = None
+    overview: str | None = None
+    merged: bool = False
+    item_ids: list[str] = []
+    blocked_item_ids: list[str] = []
+    eval_ids: list[str] = []
+    # Items of this report that the record could not keep: it holds at most
+    #   30 item ids, the blocked ones first.
+    not_kept: list[str] = []
+
+
 class CodeToolView(Out):
     id: str | None = None
     name: str | None = None
@@ -524,8 +615,10 @@ class ToolDefinition(Out):
 
 class RagPart(Out):
     """One stage of a RAG config: the extractor, chunker, embedding, vector
-    store or reranker."""
+    store or reranker. `id` is what `create_rag_config` takes to use the
+    part again."""
 
+    id: str | None = None
     name: str | None = None
     description: str | None = None
     extractor_type: str | None = None
@@ -575,6 +668,89 @@ class DocumentView(Out):
     filename: str | None = None
     mime_type: str | None = None
     size: int | None = None
+
+
+class RagPartOption(RagPart):
+    """A part of the project that a new RAG config can use again."""
+
+    # RAG configs of the project that use the part.
+    used_by: list[str] = []
+    created_by_this_run: bool = False
+    # Extractor configs only: how many documents of the library have an
+    # extraction for it. A new RAG config indexes only such documents.
+    extracted_documents: int | None = None
+    # Extractor configs only: whether a new RAG config may use it under
+    # the model policy, and why not.
+    allowed: bool | None = None
+    note: str | None = None
+
+
+class RagModelOption(Out):
+    """An embedding or reranker model that Kiln offers, and whether a new
+    RAG config of this run may use it."""
+
+    model_provider_name: str
+    model_name: str
+    name: str | None = None
+    allowed: bool = True
+    note: str | None = None  # why it is refused
+    n_dimensions: int | None = None
+    max_input_tokens: int | None = None
+    suggested_for_chunk_embedding: bool | None = None
+    deprecated: bool | None = None
+
+
+class RagParts(Out):
+    """What a new RAG config can be made from. The tuner creates chunker,
+    embedding, vector store (search type) and reranker configs. It creates
+    no extractor config and starts no extraction."""
+
+    documents: int = 0
+    # tag -> how many documents carry it.
+    document_tags: dict[str, int] = {}
+    extractors: list[RagPartOption] = []
+    chunkers: list[RagPartOption] = []
+    embeddings: list[RagPartOption] = []
+    vector_stores: list[RagPartOption] = []
+    rerankers: list[RagPartOption] = []
+    embedding_models: list[RagModelOption] = []
+    reranker_models: list[RagModelOption] = []
+    created_this_run: int = 0
+    max_created_per_run: int = 0
+    index_max_bytes: int = 0
+    note: str = ""
+
+
+class RagIndexView(Out):
+    """The state of a RAG config's index. `complete`: every document went
+    through every step and every chunk is in the index."""
+
+    rag_config_id: str
+    complete: bool = False
+    documents: int = 0
+    documents_done: int = 0
+    chunks: int = 0
+    chunks_indexed: int = 0
+    errors: list[str] = []
+    note: str | None = None
+
+
+class RagConfigCreated(Out):
+    """A RAG config this run created. Attach `tool_id` in
+    `tools_config.tools` of a new run config."""
+
+    tool_id: str
+    rag_config: RagConfigView
+    # part -> the id of the config this call created for it.
+    created_parts: dict[str, str] = {}
+    index: RagIndexView
+    # What the index sent to the embedding model, counted before the call.
+    paid_documents: int = 0
+    paid_bytes: int = 0
+    # The document check: what was read, and a flag when a document holds
+    # the expected output of an eval item.
+    document_check: str | None = None
+    note: str | None = None
 
 
 class KilnTaskToolView(Out):
@@ -640,6 +816,10 @@ class ValSummary(Out):
 
 Id = Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9_.:\-]+$")
 Tag = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_\-]+$")
+# An id that a request can leave out.
+OptionalId = Field(
+    default=None, min_length=1, max_length=200, pattern=r"^[A-Za-z0-9_.:\-]+$"
+)
 
 
 class NoArgs(In):
@@ -711,6 +891,15 @@ class TrainResultsRequest(In):
     offset: int = Field(default=0, ge=0)
 
 
+class FailureCardsRequest(In):
+    eval_id: str = Id
+    run_config_id: str = Id
+    item_ids: list[str] | None = Field(default=None, max_length=200)
+    # A page of cards; a page also ends at the answer cap.
+    limit: int = Field(default=10, ge=1, le=50)
+    offset: int = Field(default=0, ge=0)
+
+
 class TrainItemsRequest(In):
     eval_id: str | None = None
     limit: int = Field(default=20, ge=1, le=200)
@@ -761,11 +950,165 @@ class MemoryUpdate(In):
     tags: list[str] | None = Field(default=None, max_length=20)
 
 
+# A train item id in a defect record. Kiln's ids are short; the bound keeps
+# the record's id lines inside the memory content cap.
+ItemId = Annotated[
+    str, Field(min_length=1, max_length=40, pattern=r"^[A-Za-z0-9_.:\-]+$")
+]
+
+
+class ExternalDefectReport(In):
+    """A defect outside the harness: no change to the prompt, the model,
+    the tools, the skills or the settings can fix it."""
+
+    source: str = Field(
+        min_length=1,
+        max_length=120,
+        description="The tool, by its name in the run config, or the data source.",
+    )
+    kind: Literal["broken_tool", "stale_data", "quota", "other"]
+    seen: str = Field(
+        min_length=20,
+        max_length=600,
+        description=(
+            "What the traces show: the call, what came back, and what a"
+            " correct answer needs."
+        ),
+    )
+    checked: str = Field(
+        min_length=20,
+        max_length=400,
+        description=(
+            "How you told it from a harness problem: the call was valid, and"
+            " the same call fails on another run config or another run."
+        ),
+    )
+    item_ids: list[ItemId] = Field(
+        min_length=1,
+        max_length=20,
+        description="The train items whose traces show the defect.",
+    )
+    # No default: the reporter decides it each time.
+    blocked_item_ids: list[ItemId] = Field(
+        max_length=20,
+        description=(
+            "The items of item_ids that no harness change can make pass while"
+            " the defect is there. Empty when a harness change can still make"
+            " each one pass."
+        ),
+    )
+    rc_ids: list[Annotated[str, Id]] = Field(
+        default=[],
+        max_length=5,
+        description="The run configs whose traces show it.",
+    )
+    issue_ids: list[Annotated[str, Id]] = Field(
+        default=[],
+        max_length=10,
+        description="The issue memory records whose failing items it explains.",
+    )
+    harness_can_still: str | None = Field(
+        default=None,
+        max_length=300,
+        description="What a harness change can still do, when there is one.",
+    )
+
+
 class RunConfigCreate(In):
     name: KilnName120 = Field(min_length=1, max_length=120)
     description: str | None = Field(default=None, max_length=2000)
     run_config_properties: dict[str, Any]
     provenance: dict[str, Any] | None = None
+
+
+class NewChunker(In):
+    """A new chunker config. `fixed_window`: `chunk_size` and
+    `chunk_overlap`. `semantic`: `buffer_size` and
+    `breakpoint_percentile_threshold`; it finds the breaks with the RAG
+    config's embedding model."""
+
+    chunker_type: Literal["fixed_window", "semantic"]
+    chunk_size: int | None = Field(default=None, ge=16, le=8192)
+    chunk_overlap: int | None = Field(default=None, ge=0, le=4096)
+    buffer_size: int | None = Field(default=None, ge=1, le=10)
+    breakpoint_percentile_threshold: int | None = Field(default=None, ge=1, le=99)
+
+    @model_validator(mode="after")
+    def _fields_of_the_type(self) -> NewChunker:
+        if self.chunker_type == "fixed_window":
+            if self.chunk_size is None or self.chunk_overlap is None:
+                raise ValueError(
+                    "a fixed_window chunker needs chunk_size and chunk_overlap"
+                )
+            if self.chunk_overlap >= self.chunk_size:
+                raise ValueError("chunk_overlap must be less than chunk_size")
+        elif self.buffer_size is None or self.breakpoint_percentile_threshold is None:
+            raise ValueError(
+                "a semantic chunker needs buffer_size and"
+                " breakpoint_percentile_threshold"
+            )
+        return self
+
+
+class NewEmbedding(In):
+    model_provider_name: str = Field(min_length=1, max_length=100)
+    model_name: str = ModelId
+    dimensions: int | None = Field(default=None, ge=1, le=16_384)
+
+
+class NewSearch(In):
+    """A new vector store config: the search type, and how many chunks one
+    search returns."""
+
+    store_type: Literal["lancedb_fts", "lancedb_hybrid", "lancedb_vector"]
+    similarity_top_k: int = Field(ge=1, le=50)
+
+
+class NewReranker(In):
+    model_provider_name: str = Field(min_length=1, max_length=100)
+    model_name: str = ModelId
+    top_n: int = Field(ge=1, le=50)
+
+
+class RagConfigCreate(In):
+    """A new RAG config from parts. The extractor is a config of the
+    project. Each other part is a config of the project (its id) or a new
+    one: give exactly one of the two. The reranker is optional."""
+
+    name: KilnName120 = Field(min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=2000)
+    tool_name: str = Field(max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
+    tool_description: str = Field(min_length=1, max_length=128)
+    extractor_config_id: str = Id
+    chunker_config_id: str | None = OptionalId
+    new_chunker: NewChunker | None = None
+    embedding_config_id: str | None = OptionalId
+    new_embedding: NewEmbedding | None = None
+    vector_store_config_id: str | None = OptionalId
+    new_search: NewSearch | None = None
+    reranker_config_id: str | None = OptionalId
+    new_reranker: NewReranker | None = None
+    # The document tags to index; none means every document.
+    tags: list[Annotated[str, Tag]] | None = Field(
+        default=None, min_length=1, max_length=20
+    )
+    provenance: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _one_source_per_part(self) -> RagConfigCreate:
+        for part, existing, new in (
+            ("chunker", self.chunker_config_id, self.new_chunker),
+            ("embedding", self.embedding_config_id, self.new_embedding),
+            ("search", self.vector_store_config_id, self.new_search),
+        ):
+            if (existing is None) == (new is None):
+                raise ValueError(
+                    f"give exactly one of the existing {part} config's id and"
+                    f" a new {part}"
+                )
+        if self.reranker_config_id is not None and self.new_reranker is not None:
+            raise ValueError("give at most one of reranker_config_id and new_reranker")
+        return self
 
 
 class InputTransformValidate(In):

@@ -87,6 +87,7 @@ CHECK_FINDINGS = {
     "judge_copy": "copied",
     "generality": "leaked",
     "reference_check": "found",
+    "growth": "over",
 }
 BASELINE_PROGRESS_PREFIX = "baseline measuring: "
 
@@ -530,9 +531,9 @@ class RunModel:
         self.names.see(rc)
         if item is not None:
             item.rc_id = rc
-            # A re-measure completes an rc another item built: it never
-            # names the rc.
-            if item.kind != "remeasure":
+            # A re-measure completes an rc another item built, and a repeat
+            # measures one again: neither names the rc.
+            if item.kind not in ("remeasure", "repeat"):
                 self.rc_items[rc] = item.item_id
 
     def _add_concern(self, eval_id: str, score_key: str, row: Any) -> None:
@@ -602,6 +603,13 @@ class RunModel:
     def _on_eval_item_dropped(self, s: Stamped, f: Mapping[str, Any]) -> None:
         # A planned eval build that code dropped because eval building is
         # off. The item never starts, so it gets no card: only this line.
+        text = _text(f.get("line"))
+        if text:
+            self._say(s, "warn", text)
+
+    def _on_defect_guard(self, s: Stamped, f: Mapping[str, Any]) -> None:
+        # A fix arm that code changed or dropped because of a defect
+        # outside the harness. Only this line: a dropped arm gets no card.
         text = _text(f.get("line"))
         if text:
             self._say(s, "warn", text)
@@ -727,6 +735,12 @@ class RunModel:
             self._step(words.REVIEW_STEP, status, text)
         if line := _text(f.get("line")):
             self._say(s, "warn" if review.status == "failed" else "run", line)
+
+    def _on_owner_questions(self, s: Stamped, f: Mapping[str, Any]) -> None:
+        # The questions to the owner: how many have an answer, and how many
+        # took their default. The dialog itself is the app's.
+        if line := _text(f.get("line")):
+            self._say(s, "run", line)
 
     # ---- phases ----
 
@@ -979,6 +993,9 @@ class RunModel:
 
     def _on_reference_check(self, s: Stamped, f: Mapping[str, Any]) -> None:
         self._check("reference_check", f)
+
+    def _on_growth(self, s: Stamped, f: Mapping[str, Any]) -> None:
+        self._check("growth", f)
 
     def _on_queue_drawn(self, s: Stamped, f: Mapping[str, Any]) -> None:
         item = self.item(f.get("item_id"))
@@ -1313,8 +1330,13 @@ class RunModel:
         who = item.item_id
         if rc and rc == gate.promoted:
             item.gate = "promoted"
-            concern, change = self._val_change(gate, item)
-            self._say(s, "promo", log.promoted(who, concern, change), bold=True)
+            decision = gate.decision
+            if decision is not None and decision.grounds == "design":
+                line = log.promoted_on_tie(who, decision.technique_id)
+            else:
+                concern, change = self._val_change(gate, item)
+                line = log.promoted(who, concern, change)
+            self._say(s, "promo", line, bold=True)
         elif rc in gate.copied:
             item.gate = "copied"
             self.refused.add(rc)

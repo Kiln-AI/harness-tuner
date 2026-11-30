@@ -71,6 +71,18 @@ Layout of a record, by kind:
                            round, round no, items, screened on evals,
                            verdict, reason, quality, measured, run, date,
                            baseline rc, result (the result as one JSON line)
+    defect       overview  [RESOLVED: ]FIX ELSEWHERE: <source> (<kind>): <seen>
+                 tags      external_defect
+                 content   `key: value` lines (`DefectRecord`): source, defect,
+                           seen, checked, items, blocked items, evals,
+                           run configs, issues, harness, recorded
+                           + `- <date> <role>, run <id>: <seen>` for each
+                             later report of the same defect
+    dropped idea overview  DROPPED IDEA: <idea> on issue <issue id> — failed
+                           <n> times (<arm labels>)
+                 tags      dead_end · dropped_idea
+                 content   `DroppedIdea`: issue, idea, failures, arms, rule,
+                           date
 """
 
 from __future__ import annotations
@@ -171,6 +183,10 @@ PROBE_TAG = "probe"
 # `lesson`, a dead end as a `dead_end` — so a run starts from what earlier
 # runs screened, with one tag list.
 SCREEN_TAG = "screen"
+# The record code writes when an idea is dropped for an issue
+# (`DroppedIdea`): a `dead_end` that also carries this tag, so a planner finds
+# it with the dead ends, and code finds it with one tag list.
+DROPPED_IDEA_TAG = "dropped_idea"
 
 # ---- record kinds ----
 
@@ -186,6 +202,9 @@ class RecordKind(StrEnum):
     BASELINE = "baseline"
     VAL = "val"
     LESSON = "lesson"
+    # A defect outside the harness (`DefectRecord`): a broken tool, stale
+    # data, a quota. Not an issue: no experiment can fix it.
+    EXTERNAL_DEFECT = "external_defect"
     OTHER = "other"
 
 
@@ -199,6 +218,7 @@ KIND_PRECEDENCE: tuple[RecordKind, ...] = (
     RecordKind.BASELINE,
     RecordKind.VAL,
     RecordKind.LESSON,
+    RecordKind.EXTERNAL_DEFECT,
 )
 
 
@@ -247,6 +267,9 @@ AUDITED_RC_TAG_PREFIX = "audited_rc_"
 # `smell`, `smell_<smell id>` and the `audited_rc_<id>` tag of the baseline
 # it reviewed. Bound to no eval: a smell is about the harness.
 SMELL_TAG = "smell"
+# An owner question (`owner_questions`): a task-scope `constraint` with this
+# tag, which only loop code writes; the gateway refuses it to agents.
+OWNER_QUESTION_TAG = "owner_question"
 SMELL_TAG_PREFIX = "smell_"
 # The machine binding between an eval and its issue memories (`eval_<eval_id>`).
 # Parsed for NUMERIC ids only — Kiln ids are numeric everywhere, and reading a
@@ -652,6 +675,12 @@ class IssueNote:
         return f"- WONT_FIX ({date}): {reason}"
 
     @staticmethod
+    def smell_gone(date: str, rc_id: str, basis: str) -> str:
+        """A smell issue of an earlier baseline, closed by code: `basis` is
+        code's own sentence, never an agent's."""
+        return f"- no longer shown on baseline {rc_id} ({date}): {basis}"
+
+    @staticmethod
     def eval_built(eval_id: str, date: str) -> str:
         """The durable eval↔issue link, the human-readable twin of
         the `eval_<id>` tag."""
@@ -815,6 +844,22 @@ EXPERIMENT_TRANSITIONS: dict[ExperimentState, frozenset[ExperimentState]] = {
 }
 STAMPABLE_STATES = frozenset(
     {ExperimentState.VERDICT, ExperimentState.REFUTED, ExperimentState.UNVERIFIED}
+)
+# The states that count as a failure of the arm's idea (the three-failures
+# rule, `MemoryWriter.rejected_ideas`): a train measurement that says the
+# arm did not fix its issue. REFUTED is the analysis; NOT LANDED is the
+# measurement engine's stop on the items the arm was built to fix. A DEAD
+# END is not counted: most are a fault of the build (a generality leak, a
+# judge copy, a missing reference) or a lever that did not apply, not a
+# measurement of the idea. UNVERIFIED is not counted: too few items differ
+# to say that the idea failed. FAILED (infra), ABANDONED and CAPPED are not
+# results, and a verdict is a win on train whatever the val gate did with
+# it later.
+IDEA_FAILURE_STATES = frozenset(
+    {
+        ExperimentState.REFUTED,
+        ExperimentState.NOT_LANDED,
+    }
 )
 # The two stamps the val gate appends AFTER the state: `— PROMOTED <MM-DD>`
 # and its twin `— REJECTED AT VAL <MM-DD>` (without it a loser's
@@ -1087,9 +1132,12 @@ TECHNIQUE_MAX_CHARS = 60  # the lever name: `prompt`, `skill`, `tool_config`
 HYPOTHESIS_MAX_CHARS = 900
 PREDICTED_EFFECT_MAX_CHARS = 300
 HEAD_ID_MAX_CHARS = 120  # a run config, eval or memory id; a group name
+PREDICTED_ITEMS_MAX_CHARS = 300  # the `target items:` and `at-risk items:` ids
 CONFLICT_FLAGS_MAX_CHARS = 600
 CHANGE_MAX_CHARS = 300  # the build's `change:` summary
-FINDING_MAX_CHARS = 400  # a `generality:`, `judge copy:` or `reference check:`
+FINDING_MAX_CHARS = (
+    400  # a `generality:`, `judge copy:`, `reference check:` or `growth:`
+)
 #   finding
 
 
@@ -1106,14 +1154,137 @@ def technique_label(technique: str) -> str:
     return head_value(technique, TECHNIQUE_MAX_CHARS)
 
 
+# ---- ideas: what the three-failures rule counts ----
+
+# An idea is dropped for an issue after this many failed arms, when no arm
+# of the idea won on that issue.
+IDEA_DROP_FAILURES = 3
+IDEA_MAX_CHARS = 200
+# A technique document of the knowledge skill, as the planner names it in a
+# hypothesis: `techniques/<id>.md`, with or without the `.md`.
+_TECHNIQUE_REF_RE = re.compile(r"techniques/([a-z0-9][a-z0-9-]*)")
+
+
+def idea_key(
+    technique: str,
+    hypothesis: str | None = None,
+    technique_id: str | None = None,
+) -> str:
+    """The key of "the same idea" on one issue, so that code can count it.
+
+    It is the lever (the arm's `technique`, lower case, one line), plus the
+    technique document of the knowledge skill that the plan applies:
+    `prompt`, or `prompt + few-shot-examples`. The document is the plan's
+    `technique_id` when it is set. Else, for a plan or a record from before
+    that field, it is each document that the hypothesis names
+    (`techniques/<id>.md`), sorted. So an older arm that named
+    `techniques/few-shot-examples.md` and a newer arm with that
+    `technique_id` are one idea. Two arms on one issue are the same idea
+    when they use the same lever and the same technique documents. An arm
+    that names no technique document is the plain use of its lever.
+
+    The key is read from what the planner already writes. It does not read
+    the meaning of a hypothesis: two different prompt changes that name no
+    technique document are one idea."""
+    lever = technique_label(technique).casefold()
+    planned = (technique_id or "").strip().casefold()
+    named = (
+        [planned]
+        if planned
+        else sorted(set(_TECHNIQUE_REF_RE.findall((hypothesis or "").casefold())))
+    )
+    return clamp(" + ".join([lever, *named]), IDEA_MAX_CHARS)
+
+
+@dataclass(frozen=True)
+class DroppedIdea:
+    """The record of an idea that code dropped for an issue: a task-scope
+    `dead_end` with the `dropped_idea` tag. It lasts across waves and runs.
+
+        overview  DROPPED IDEA: <idea> on issue <issue id> — failed <n>
+                  times (<arm labels>)[ — LIFTED <MM-DD>]
+        content   issue / idea / failures / arms / rule / date [/ lifted]
+
+    A later win of the idea on the issue lifts the drop: code appends
+    ` — LIFTED <MM-DD>` to the overview and a `lifted:` line, and a lifted
+    record no longer keeps the idea dropped."""
+
+    issue_id: str
+    idea: str
+    failures: int
+    arms: tuple[str, ...] = ()
+    date: str = ""
+    lifted: str = ""  # the date of the win that lifted the drop
+
+    OVERVIEW_LEAD = "DROPPED IDEA: "
+    LIFTED_STAMP = " — LIFTED "
+    RULE = (
+        f"code drops an idea for an issue after {IDEA_DROP_FAILURES} failed arms"
+        " and no win. A failed arm ends REFUTED or NOT LANDED. The idea is"
+        " the lever and the technique document that the plan applies."
+    )
+
+    @property
+    def overview_head(self) -> str:
+        """The part of the overview that names the idea and the issue. It is
+        never cut: an idea and an id are bounded on the record."""
+        return f"{self.OVERVIEW_LEAD}{self.idea} on issue {self.issue_id} "
+
+    @property
+    def overview_tail(self) -> str:
+        """The count and the failed arms. The overview cap cuts this part."""
+        arms = f" ({', '.join(self.arms)})" if self.arms else ""
+        return f"— failed {self.failures} times{arms}"
+
+    def render(self) -> str:
+        pairs = [
+            ("issue", head_value(self.issue_id, HEAD_ID_MAX_CHARS)),
+            ("idea", head_value(self.idea, IDEA_MAX_CHARS)),
+            ("failures", str(self.failures)),
+        ]
+        if self.arms:
+            pairs.append(("arms", ", ".join(self.arms)))
+        pairs.append(("rule", self.RULE))
+        if self.date:
+            pairs.append(("date", self.date))
+        if self.lifted:
+            pairs.append(("lifted", self.lifted))
+        return render_kv(pairs)
+
+    @classmethod
+    def parse(cls, content: str | None) -> DroppedIdea | None:
+        """None when the content has no `issue:` and `idea:` lines: a record
+        that code did not write. It then drops nothing."""
+        found: dict[str, str] = {}
+        for key, value in kv_lines(content):
+            found.setdefault(key, value)
+        if not found.get("issue") or not found.get("idea"):
+            return None
+        try:
+            failures = int(found.get("failures", ""))
+        except ValueError:
+            failures = IDEA_DROP_FAILURES
+        arms = tuple(a.strip() for a in found.get("arms", "").split(",") if a.strip())
+        return cls(
+            issue_id=found["issue"],
+            idea=found["idea"],
+            failures=failures,
+            arms=arms,
+            date=found.get("date", ""),
+            lifted=found.get("lifted", ""),
+        )
+
+
 @dataclass(frozen=True)
 class FixOpening:
     """The content `open_experiment` writes for a fix arm. The verdict
     REPLACES this block with the analyzer's body, so `record_verdict`
-    carries `issue:` / `technique:` / `head_to_head_group:` forward: the
-    `lever_attempts` count reads arms per `issue` × `technique`, and the
-    head-to-head group must survive the verdict. Each value is bounded on render (see
-    `TECHNIQUE_MAX_CHARS`)."""
+    carries `issue:` / `technique:` / `idea:` / `head_to_head_group:`
+    forward: the `lever_attempts` count reads arms per `issue` × `technique`,
+    the three-failures rule reads failed arms per `issue` × `idea`
+    (`idea_key`, computed here from the technique and the hypothesis), and
+    the head-to-head group must survive the verdict. Each value is bounded
+    on render (see `TECHNIQUE_MAX_CHARS`)."""
 
     hypothesis: str
     predicted_effect: str
@@ -1123,7 +1294,14 @@ class FixOpening:
     technique: str
     head_to_head_group: str | None = None
     reused_rc_id: str | None = None  # measures a prior run's built rc
+    technique_id: str | None = None  # the plan's technique document
     wildcard: bool = False  # the wave's out-of-the-box arm
+    # The plan's item-level prediction (train ids): the items the change
+    #   should fix, and the items the parent passes that it could break.
+    #   Code grades them after the train measurement
+    #   (`kiln_harness_tuner.predictions`).
+    target_items: tuple[str, ...] = ()
+    at_risk_items: tuple[str, ...] = ()
 
     def render(self) -> str:
         pairs = [
@@ -1136,7 +1314,16 @@ class FixOpening:
             ("eval", head_value(self.eval_id, HEAD_ID_MAX_CHARS)),
             ("issue", head_value(self.issue_id, HEAD_ID_MAX_CHARS)),
             ("technique", technique_label(self.technique)),
+            ("idea", idea_key(self.technique, self.hypothesis, self.technique_id)),
         ]
+        for key, ids in (
+            ("target items", self.target_items),
+            ("at-risk items", self.at_risk_items),
+        ):
+            if ids:
+                pairs.append(
+                    (key, head_value(", ".join(ids), PREDICTED_ITEMS_MAX_CHARS))
+                )
         if self.head_to_head_group:
             pairs.append(
                 (
@@ -1195,12 +1382,14 @@ def head_to_head_line(group: str) -> str:
 CARRIED_KEYS = (
     "issue",
     "technique",
+    "idea",
     "rc",
     "reused rc",
     "change",
     "generality",
     "judge copy",
     "reference check",
+    "growth",
 )
 # Every `key: value` line of an experiment record that code reads
 # back (`ExperimentView`). The append clamp (`memory._fit_experiment_content`)
@@ -1218,6 +1407,14 @@ EXPERIMENT_HEAD_KEYS = frozenset(
         "wildcard",
         "merge of",
         "conflict flags",
+        # The plan's named items, and the grade code writes after the train
+        # measurement (`kiln_harness_tuner.predictions.PREDICTION_LINE_KEYS`).
+        "target items",
+        "at-risk items",
+        "predicted fixes",
+        "predicted risks",
+        "breaks not predicted",
+        "fix check",
         *CARRIED_KEYS,
     }
 )
@@ -1290,6 +1487,12 @@ class ExperimentView:
     # Content `reference check:` — what the build names and does
     #   not attach (`kiln_harness_tuner.reference_check`), as for `generality`
     reference_check: str | None = None
+    # Content `idea:` — the key the three-failures rule counts (`idea_key`),
+    #   written when the arm opens. None on a merge and on an older record.
+    idea: str | None = None
+    # Content `growth:` — the growth limit's finding
+    #   (`kiln_harness_tuner.growth`), as for `generality`
+    growth: str | None = None
 
     @classmethod
     def from_record(cls, record: MemoryRecord) -> ExperimentView:
@@ -1338,6 +1541,8 @@ class ExperimentView:
             generality=first.get("generality"),
             judge_copy=first.get("judge copy"),
             reference_check=first.get("reference check"),
+            idea=first.get("idea"),
+            growth=first.get("growth"),
             ingredients=tuple(ingredients),
             rejection_noted=rejection_noted,
             held_noted=held_noted,
@@ -1359,6 +1564,32 @@ class ExperimentView:
     @property
     def is_merge(self) -> bool:
         return bool(self.ingredients) or self.overview_technique == MERGE_TECHNIQUE
+
+    @property
+    def idea_key(self) -> str | None:
+        """The idea this arm tried on its issue, for the three-failures rule:
+        the `idea:` line, else — for a record from before that line existed —
+        the lever alone. Not the hypothesis: a verdict replaces the opening,
+        so most older records have lost it, and a key read from it would
+        split one kind of older arm over two ideas. None when the lever is
+        not known."""
+        if self.idea:
+            return self.idea
+        lever = self.lever
+        return None if lever is None else idea_key(lever)
+
+    @property
+    def failed(self) -> bool:
+        """This arm is a failure of its idea: the analysis refuted it, or
+        the measurement engine stopped it on its target items
+        (`IDEA_FAILURE_STATES`)."""
+        return self.state in IDEA_FAILURE_STATES
+
+    @property
+    def won(self) -> bool:
+        """This arm met its goals on train: it has a verdict, and the verdict
+        is not a refutation. A later val stamp does not change it."""
+        return self.state is ExperimentState.VERDICT
 
 
 # ---- open unknowns: `OPEN: ` constraints ----
@@ -1531,4 +1762,251 @@ class BaselineView:
             content=record.content,
             rc_ids=tuple(rc_ids_from_tags(record.tags)),
             lineage=tuple(baseline_lineage(record.content)),
+        )
+
+
+# ---- defects outside the harness: `FIX ELSEWHERE: ` records ----
+#
+# A defect record names a defect that no change to the harness can fix: a
+# tool that returns wrong data, stale data, a quota. The gateway operation
+# `record_external_defect` is its one writer, so its format is code's. The
+# planner's input, the planner guard (`items.apply_defect_guard`) and the
+# report's section (`report.render_fix_elsewhere_appendix`) read it back.
+
+DEFECT_OVERVIEW_LEAD = "FIX ELSEWHERE: "
+# The owner puts this prefix on the overview after the fix (or deletes the
+# record). A resolved record blocks nothing and is not in the report.
+DEFECT_RESOLVED_PREFIX = "RESOLVED: "
+DEFECT_KINDS: dict[str, str] = {
+    "broken_tool": "broken tool",
+    "stale_data": "stale data",
+    "quota": "quota",
+    "other": "other",
+}
+DEFECT_SOURCE_MAX_CHARS = 120
+DEFECT_SEEN_MAX_CHARS = 600
+DEFECT_CHECKED_MAX_CHARS = 400
+DEFECT_HARNESS_MAX_CHARS = 300
+# The most ids a record keeps on one line. A later report adds its ids to
+# the record of the same defect, so these bound the union.
+DEFECT_MAX_ITEMS = 30
+DEFECT_MAX_IDS = 12
+# The later reports of one defect that a record keeps, newest last.
+DEFECT_MAX_NOTES = 3
+DEFECT_NOTE_MAX_CHARS = 200
+_DEFECT_NO_IDS = "none"
+
+
+def _id_line(ids: Iterable[str]) -> str:
+    return ", ".join(ids) or _DEFECT_NO_IDS
+
+
+def _ids_from_line(value: str | None) -> tuple[str, ...]:
+    if not value or value.strip().casefold() == _DEFECT_NO_IDS:
+        return ()
+    return tuple(dict.fromkeys(part for part in re.split(r"[,\s]+", value) if part))
+
+
+def _union(
+    first: Iterable[str], second: Iterable[str], limit: int | None
+) -> tuple[str, ...]:
+    return tuple(dict.fromkeys([*first, *second]))[:limit]
+
+
+def defect_key(source: str, kind: str) -> str:
+    """What makes two reports the same defect: the source, without case or
+    extra spaces, and the kind."""
+    return f"{one_line(source).casefold()}|{kind}"
+
+
+def defect_is_resolved(overview: str) -> bool:
+    """True when the owner marked the record resolved. Tolerant of case and
+    of the spaces around the prefix, because a person types it by hand."""
+    return overview.lstrip().upper().startswith(DEFECT_RESOLVED_PREFIX.strip())
+
+
+@dataclass(frozen=True)
+class DefectRecord:
+    """A defect outside the harness, as its memory record holds it.
+
+    `item_ids` are the train items on which the defect was seen: the
+    evidence. `blocked_item_ids` are the items among them that no harness
+    change can make pass while the defect is there. `seen` says what the
+    traces show. `checked` says how the reporter told the defect from a
+    problem of the harness. `harness` says what a harness change can still
+    do, and is empty when nothing was named."""
+
+    source: str  # the tool, by its name in the run config, or the data source
+    kind: str  # a key of DEFECT_KINDS
+    seen: str
+    checked: str
+    item_ids: tuple[str, ...]
+    blocked_item_ids: tuple[str, ...] = ()
+    eval_ids: tuple[str, ...] = ()
+    rc_ids: tuple[str, ...] = ()
+    issue_ids: tuple[str, ...] = ()
+    harness: str = ""
+    role: str = ""
+    run_id: str = ""
+    date: str = ""
+    notes: tuple[str, ...] = ()  # the later reports, as their `- ` lines
+
+    @property
+    def key(self) -> str:
+        return defect_key(self.source, self.kind)
+
+    def bounded(self) -> DefectRecord:
+        """The record with every text on one line and inside its bound, and
+        every id list inside its bound. `blocked_item_ids` keeps only ids
+        that are also in `item_ids`."""
+        every = tuple(dict.fromkeys(self.item_ids))
+        blocked = [i for i in dict.fromkeys(self.blocked_item_ids) if i in every]
+        # Over the bound, the blocked items are kept first: the guard reads
+        # them. The kept items stay in their first order.
+        keep = {
+            *blocked[:DEFECT_MAX_ITEMS],
+            *[i for i in every if i not in blocked][
+                : max(DEFECT_MAX_ITEMS - len(blocked), 0)
+            ],
+        }
+        items = tuple(i for i in every if i in keep)
+        return DefectRecord(
+            source=clamp(one_line(self.source), DEFECT_SOURCE_MAX_CHARS),
+            kind=self.kind if self.kind in DEFECT_KINDS else "other",
+            seen=clamp(one_line(self.seen), DEFECT_SEEN_MAX_CHARS),
+            checked=clamp(one_line(self.checked), DEFECT_CHECKED_MAX_CHARS),
+            item_ids=items,
+            blocked_item_ids=tuple(i for i in blocked if i in keep),
+            eval_ids=tuple(dict.fromkeys(self.eval_ids))[:DEFECT_MAX_IDS],
+            rc_ids=tuple(dict.fromkeys(self.rc_ids))[:DEFECT_MAX_IDS],
+            issue_ids=tuple(dict.fromkeys(self.issue_ids))[:DEFECT_MAX_IDS],
+            harness=clamp(one_line(self.harness), DEFECT_HARNESS_MAX_CHARS),
+            role=one_line(self.role),
+            run_id=one_line(self.run_id),
+            date=one_line(self.date),
+            notes=self.notes[-DEFECT_MAX_NOTES:],
+        )
+
+    def overview(self) -> str:
+        record = self.bounded()
+        lead = f"{DEFECT_OVERVIEW_LEAD}{record.source} ({DEFECT_KINDS[record.kind]}): "
+        return clamp(f"{lead}{record.seen}", OVERVIEW_MAX_CHARS)
+
+    def render(self) -> str:
+        """The record's content. With Kiln's ids its bounds keep it under
+        `CONTENT_MAX_CHARS`. With longer ids, the notes go first, oldest
+        first, and a last clamp keeps the write valid."""
+        record = self.bounded()
+        pairs = [
+            ("source", record.source),
+            ("defect", record.kind),
+            ("seen", record.seen),
+            ("checked", record.checked),
+            ("items", _id_line(record.item_ids)),
+            ("blocked items", _id_line(record.blocked_item_ids)),
+            ("evals", _id_line(record.eval_ids)),
+            ("run configs", _id_line(record.rc_ids)),
+            ("issues", _id_line(record.issue_ids)),
+        ]
+        if record.harness:
+            pairs.append(("harness", record.harness))
+        pairs.append(
+            (
+                "recorded",
+                f"{record.role or 'unknown'} · run {record.run_id or 'unknown'}"
+                f" · {record.date or 'unknown'}",
+            )
+        )
+        head = render_kv(pairs)
+        notes = list(record.notes)
+        while notes and len("\n".join([head, *notes])) > CONTENT_MAX_CHARS:
+            notes.pop(0)
+        return clamp("\n".join([head, *notes]), CONTENT_MAX_CHARS)
+
+    @classmethod
+    def parse(cls, content: str | None) -> DefectRecord | None:
+        """Lenient, as every parse here. None when there is no `source:`
+        line: the record is then not one that code wrote, and code reads
+        nothing from it."""
+        found: dict[str, str] = {}
+        for key, value in kv_lines(content):
+            found.setdefault(key.strip().casefold(), value)
+        if not found.get("source"):
+            return None
+        role, run_id, date = "", "", ""
+        parts = [part.strip() for part in found.get("recorded", "").split("·")]
+        if len(parts) == 3:
+            role, run_id, date = parts
+            run_id = run_id.removeprefix("run ").strip()
+        kind = found.get("defect", "other")
+        return cls(
+            source=found["source"],
+            kind=kind if kind in DEFECT_KINDS else "other",
+            seen=found.get("seen", ""),
+            checked=found.get("checked", ""),
+            item_ids=_ids_from_line(found.get("items")),
+            blocked_item_ids=_ids_from_line(found.get("blocked items")),
+            eval_ids=_ids_from_line(found.get("evals")),
+            rc_ids=_ids_from_line(found.get("run configs")),
+            issue_ids=_ids_from_line(found.get("issues")),
+            harness=found.get("harness", ""),
+            role=role,
+            run_id=run_id,
+            date=date,
+            notes=tuple(
+                line for line in (content or "").splitlines() if line.startswith("- ")
+            ),
+        )
+
+    def merged(self, later: DefectRecord) -> DefectRecord:
+        """This record with a later report of the same defect added. The
+        first report's `seen` and `checked` stay. The ids are joined, and
+        the later report's `seen` becomes one note line. A `harness` text is
+        taken from the later report only when this record has none."""
+        later = later.bounded()
+        note = clamp(
+            f"- {later.date or 'unknown'} {later.role or 'unknown'},"
+            f" run {later.run_id or 'unknown'}: {later.seen}",
+            DEFECT_NOTE_MAX_CHARS,
+        )
+        return DefectRecord(
+            source=self.source,
+            kind=self.kind,
+            seen=self.seen,
+            checked=self.checked,
+            # Not cut here: `bounded` cuts, and keeps the blocked items first.
+            item_ids=_union(self.item_ids, later.item_ids, None),
+            blocked_item_ids=_union(
+                self.blocked_item_ids, later.blocked_item_ids, None
+            ),
+            eval_ids=_union(self.eval_ids, later.eval_ids, DEFECT_MAX_IDS),
+            rc_ids=_union(self.rc_ids, later.rc_ids, DEFECT_MAX_IDS),
+            issue_ids=_union(self.issue_ids, later.issue_ids, DEFECT_MAX_IDS),
+            harness=self.harness or later.harness,
+            role=self.role,
+            run_id=self.run_id,
+            date=self.date,
+            notes=(*self.notes, note),
+        ).bounded()
+
+
+@dataclass(frozen=True)
+class DefectView:
+    """A task-scope `external_defect` record, as code reads it. `defect` is
+    None for a record that has the tag and not the content lines: code then
+    shows its overview and blocks nothing with it."""
+
+    id: str
+    overview: str
+    resolved: bool
+    defect: DefectRecord | None
+
+    @classmethod
+    def from_record(cls, record: MemoryRecord) -> DefectView:
+        _require_kind(record, RecordKind.EXTERNAL_DEFECT)
+        return cls(
+            id=record.id,
+            overview=record.overview,
+            resolved=defect_is_resolved(record.overview),
+            defect=DefectRecord.parse(record.content),
         )

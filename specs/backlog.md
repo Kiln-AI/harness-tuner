@@ -16,15 +16,6 @@ reference or `None`. `tests/test_backlog.py` checks the format.
 
 ## Ranked
 
-### Promotion on a tie
-
-- Kind: code
-- Where: tuner
-- Depends on: None
-- Source: [tie-promotion](projects/tie-promotion/project_overview.md)
-
-Knowledge settles a tie, never a loss. The stretch goal is a difference inside the variance.
-
 ### Single-turn prompt caching in Kiln
 
 - Kind: gap
@@ -34,27 +25,6 @@ Knowledge settles a tie, never a loss. The stretch goal is a difference inside t
 
 The cost that Kiln measures can be wrong when a single-turn task gets no caching. It also decides
 if `skill-into-the-prompt` can save money.
-
-### RAG
-
-- Kind: gap
-- Where: tuner
-- Depends on: None
-- Source: [kiln_gaps.md](projects/biological_bootloader/kiln_gaps.md), gap 5; overview 7.1
-
-The lever. RAG or skill, and when each wins. Documents and extraction first; extract once and do
-not tune it. Test that RAG helps before the chunker and the search type. Reranking. Size in tokens,
-not in documents.
-
-### Detectors from the trace counts
-
-- Kind: detector
-- Where: tuner
-- Depends on: None
-- Source: functional spec 12.3; [kiln_gaps.md](projects/biological_bootloader/kiln_gaps.md), "Not a Kiln gap"
-
-A very large tool result; repeated calls and loops; a run that ends at a limit; unused tools and
-skills; a skill of a few words. The raw counts exist in `gateway/trace_files.py`.
 
 ### Budget-aware planning
 
@@ -326,33 +296,6 @@ Order: the plan of a run for an agent that queries data and reports on it.
 
 Failure: the agent ignores a rule where it is, and follows it when it comes back in a tool result.
 
-### Playbook: a classifier whose answers collapse to one class
-
-- Kind: playbook
-- Where: knowledge
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-Failure: a classifier gives one class to most inputs.
-
-### Playbook: a change that fixes its target and breaks passing items
-
-- Kind: playbook
-- Where: knowledge
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-Failure: the change fixes the items it was built for, and items that passed now fail.
-
-### Playbook: a defect outside the harness
-
-- Kind: playbook
-- Where: knowledge
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-Failure: a broken tool, stale data or a quota. No harness change fixes it.
-
 ### Playbook: eval feedback with a score and no reason
 
 - Kind: playbook
@@ -379,15 +322,6 @@ Eval: measure a structural change against plain retries with the same number of 
 - Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
 
 Eval: the score goes up, and the outputs get worse in a way that the eval does not see.
-
-### Smell: very many skills
-
-- Kind: smell
-- Where: knowledge
-- Depends on: None
-- Source: overview 9
-
-The agent has so many skills that their descriptions crowd its context.
 
 ### Smell: a long list of "must" and "never" lines
 
@@ -426,15 +360,6 @@ prompt. The diagnosis is the technique `Prompt cache usage`.
 - Source: [design notes](projects/biological_bootloader/knowledge_system_design.md)
 
 The evals test less than the agent does in production.
-
-### Detectors from the harness counts
-
-- Kind: detector
-- Where: tuner
-- Depends on: None
-- Source: functional spec 12.3
-
-Too many skills; too many tools.
 
 ### Compaction and tool-result clearing in Kiln
 
@@ -494,80 +419,6 @@ leak risk before anything teaches it.
 The v2 eval-input routes, multi-turn synthetic items and world resets are not reachable. Decide
 what the tuner must read.
 
-### Guards before a measurement
-
-- Kind: code
-- Where: tuner
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-A limit on how much a change grows the harness, and no phrase copied from a trace or an eval.
-
-### What the planner is given for each failed item
-
-- Kind: code
-- Where: tuner
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-The input, the output, what was expected, the step that lost it, a matching success, and a label
-for the kind of failure. Never a score alone.
-
-### A lasting record of each issue and each rejected idea
-
-- Kind: code
-- Where: tuner
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-An idea is dropped after three failures.
-
-### Graded predictions for each experiment
-
-- Kind: code
-- Where: tuner
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-For each experiment: one failure pattern, one surface, the items it should fix and the items at
-risk. The next wave grades the predictions.
-
-### A fix passes the items that led to it
-
-- Kind: code
-- Where: tuner
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-A fix must pass the items that led to it, and break none that passed.
-
-### A check of the spread of labels, for a classifier
-
-- Kind: code
-- Where: tuner
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-Compare the spread of the predicted labels with the spread of the expected labels.
-
-### A "fix elsewhere" result in the report
-
-- Kind: code
-- Where: tuner
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-The report names a defect outside the harness, which no experiment can fix.
-
-### A baseline review that closes a smell issue
-
-- Kind: code
-- Where: tuner
-- Depends on: None
-- Source: [V1 coverage](projects/biological_bootloader/v1_coverage.md), section 7
-
-The baseline reviewer closes a smell issue that a new baseline no longer shows.
-
 ### Rename the code field `technique` to `lever`
 
 - Kind: code
@@ -577,45 +428,6 @@ The baseline reviewer closes a smell issue that a new baseline no longer shows.
 
 The field on each experiment names the kind of surface it changes. That is a lever kind.
 
-### Conflicting requirements
-
-- Kind: smell
-- Where: knowledge
-- Depends on: None
-- Source: owner, 2026-11-13
-
-Two texts that the agent reads ask for things that cannot both hold: the prompt, a tool description,
-a skill, a tool's response. The agent then follows one at random. The remedy can need the owner.
-
-### Questions to the owner before wave 1
-
-- Kind: code
-- Where: tuner
-- Depends on: Conflicting requirements
-- Source: owner, 2026-11-13
-
-A new project. After recon and the design review, ask the owner what only the owner can decide, such
-as which of two conflicting requirements wins. Each question offers options, plus "other" as text.
-
-### A repeat measurement the planner can ask for
-
-- Kind: code
-- Where: tuner, knowledge
-- Depends on: None
-- Source: [repeat-measurement](projects/repeat-measurement/project_overview.md)
-
-A planner item, or a flag on `remeasure`, that drives and judges an existing run config again on
-train items. Today only `--noise-check` repeats a measurement, one time, before wave 1.
-
-### A read fence on expected outputs for the design reviewer
-
-- Kind: code
-- Where: tuner
-- Depends on: None
-- Source: [smell_detection.md](projects/biological_bootloader/components/smell_detection.md), 4.3; phase 7 code review
-
-A hard read fence in code, so that the design reviewer cannot read `traces/_expected/`. Today only
-the text of its skill keeps it out.
 
 ### Feature engineering on the data that reaches the model
 
@@ -679,6 +491,47 @@ the task that exists, also for a sub-agent that the user made.
 
 The gateway shows the call and the returned text, not the sub-agent's own trace. A read needs a
 proof that the parent run is a train drive of this run.
+### The cost and latency of a RAG search
+
+- Kind: gap
+- Where: kiln
+- Depends on: None
+- Source: [rag-lever](projects/rag-lever/project_overview.md), section 3
+
+Kiln records no cost for an embedding or reranker call and no time for a search in a run's usage,
+and reports no cost for an index. Until it does, a RAG arm is not measured under speed or cost,
+and an index is not in `--budget-usd`.
+
+### One smell issue across baselines
+
+- Kind: code
+- Where: tuner
+- Depends on: None
+- Source: [architecture](../docs/architecture.md), section 18.6
+
+A smell that a new baseline still shows gets a second issue, and the earlier issue stays open.
+Carry one issue across baselines, or close the earlier one with a link to the new one.
+
+### Failed drives as a detector input
+
+- Kind: detector
+- Where: tuner
+- Depends on: None
+- Source: [architecture.md](../docs/architecture.md), section 18.4
+
+A drive that Kiln stops at a limit stores no trace, so `run_near_limit` cannot see it. Give the
+detectors the train job errors of the baseline, and report a run that a limit stopped.
+
+### A tie inside the variance
+
+- Kind: code
+- Where: tuner
+- Depends on: None
+- Source: [tie-promotion](projects/tie-promotion/functional_spec.md), section 12
+
+Promote a `Keep it.` candidate whose small val loss is inside the measured variance. Needs a val
+noise pass of the baseline (new spend at each gate) and the floor of section 8.
+
 ### Output modes that a model supports
 
 - Kind: gap
@@ -709,3 +562,23 @@ in it, and code proves them only by Kiln's own record of the mode on the saved r
 The limit on holed val gates counts by rc id, and a merge has a new id. A win with its own val hole
 can come back in merge after merge, each one a full val pass. Fix: count a merge's holed gate
 against each of its wins too, and stamp a win at the limit. The risk is a count on a good win.
+
+### Blocked items out of an arm's first block
+
+- Kind: code
+- Where: tuner
+- Depends on: None
+- Source: [architecture](../docs/architecture.md), section 8, "Defect records"
+
+A train item that a defect record blocks stays among the failing items of the discriminating
+block. An arm can then stop NOT LANDED because of the defect. Take such items after the others.
+
+### A check that a recorded defect is gone
+
+- Kind: code
+- Where: tuner
+- Depends on: None
+- Source: [architecture](../docs/architecture.md), section 8, "Defect records"
+
+Only the owner resolves a defect record. A cheap drive of one blocked item at the start of a
+run can show that the tool works again, and tell the owner that the record is out of date.
