@@ -19,11 +19,14 @@ terminal.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Collection
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
-from kiln_harness_tuner import tie
+from kiln_harness_tuner import input_transform, rag_lever, tie
 from kiln_harness_tuner.analysis import (
     AnalysisError,
     MeasurementFailed,
@@ -37,9 +40,14 @@ from kiln_harness_tuner.analysis import (
     success_by_rule,
     success_by_speed_rule,
 )
+from kiln_harness_tuner.failure_notes import append_notes
 from kiln_harness_tuner.generality import GeneralityCheck, check_generality
+from kiln_harness_tuner.growth import GrowthCheck, check_growth
 from kiln_harness_tuner.judge_copy import JudgeCopyCheck, check_judge_copies
+from kiln_harness_tuner.kiln import KilnAPIError, KilnError
+from kiln_harness_tuner.label_spread import load_setup, log_spreads, run_config_spreads
 from kiln_harness_tuner.latency import latency_line, sample_inputs, split_inputs
+from kiln_harness_tuner.levers import LeverVerdict
 from kiln_harness_tuner.measure import (
     Candidate,
     Measured,
@@ -54,6 +62,7 @@ from kiln_harness_tuner.memory import (
 )
 from kiln_harness_tuner.memory_schema import RecordKindError
 from kiln_harness_tuner.objective import decisive, is_efficiency
+from kiln_harness_tuner.predictions import grade_predictions
 from kiln_harness_tuner.probes import rc_props, run_code_probe
 from kiln_harness_tuner.provider_errors import ProviderQuotaError
 from kiln_harness_tuner.reference_check import ReferenceCheck, check_references
@@ -71,11 +80,15 @@ from kiln_harness_tuner.schemas import (
     EvalOnlyItem,
     EvalTarget,
     ExperimentItem,
+    ExternalDefect,
+    FailureNote,
     FixWork,
     ItemOutcome,
+    LabelSpread,
     LatencyComparison,
     MeasureIssueBaselineItem,
     MeasurementSummary,
+    PredictionGrade,
     ProbeAnswer,
     ProbeInput,
     ProbeItem,
@@ -84,6 +97,8 @@ from kiln_harness_tuner.schemas import (
     RcBuildInput,
     RcBuildResult,
     RemeasureItem,
+    RepeatItem,
+    RepeatResult,
     ResidualMiss,
     Usage,
     dump_or_none,
@@ -213,6 +228,7 @@ def _outcome(
     result=None,
     infra_error: ErrorInfo | None = None,
     probe: ProbeResult | None = None,
+    repeat: RepeatResult | None = None,
     speed: LatencyComparison | None = None,
     speed_verdict: str | None = None,
 ) -> ItemOutcome:
@@ -224,6 +240,7 @@ def _outcome(
         result=result,
         infra_error=infra_error,
         probe=probe,
+        repeat=repeat,
         speed=speed,
         speed_verdict=speed_verdict,
     )
@@ -289,6 +306,53 @@ def eval_build_issue(item: BatchItem) -> str | None:
     return None
 
 
+def store_failure_notes(
+    ctx: Ctx,
+    notes: list[FailureNote],
+    *,
+    run_config_id: str,
+    by: str,
+    source: str,
+    also_read: Collection[str] = (),
+) -> int:
+    """Store a reader's failure notes in the run folder
+    (`kiln_harness_tuner.failure_notes`) and log one `failure_notes` event.
+    The gateway joins them to the planner's failure cards. A note names
+    the run config whose trace was read: `run_config_id`, or its own
+    `run_config_id` when that is in `also_read` (the analyzer reads the
+    parent's traces too); any other value falls back to `run_config_id`. A
+    file that cannot be written loses the notes only: the item goes on."""
+    if not notes:
+        return 0
+    allowed = {run_config_id, *also_read}
+    notes = [
+        n
+        if n.run_config_id in allowed
+        else n.model_copy(update={"run_config_id": run_config_id})
+        for n in notes
+    ]
+    try:
+        written = append_notes(
+            ctx.run_dir, notes, run_config_id=run_config_id, by=by, source=source
+        )
+    except OSError as exc:
+        ctx.log.event("failure_notes_unavailable", source=source, error=repr(exc)[:200])
+        return 0
+    kinds: dict[str, int] = {}
+    for note in notes:
+        kinds[note.kind] = kinds.get(note.kind, 0) + 1
+    ctx.log.event(
+        "failure_notes",
+        source=source,
+        by=by,
+        run_config_id=run_config_id,
+        notes=len(notes),
+        written=written,
+        kinds=dict(sorted(kinds.items())),
+    )
+    return written
+
+
 def drop_eval_building_items(ctx: Ctx, items: list, wave: int) -> list:
     """The eval-building guard: eval building is experimental and off
     unless `--experimental-eval-building` turns it on. While it is off,
@@ -319,6 +383,95 @@ def drop_eval_building_items(ctx: Ctx, items: list, wave: int) -> list:
         )
         logger.warning("%s", line)
         ctx.dropped_eval_lines.append(line)
+    return kept
+
+
+def _ids(ids: Collection[str]) -> str:
+    return ", ".join(sorted(ids))
+
+
+def apply_defect_guard(
+    ctx: Ctx, items: list, wave: int, defects: list[ExternalDefect]
+) -> list:
+    """The defect guard: no experiment can fix a defect outside the harness
+    (a broken tool, stale data, a quota), so no fix arm is spent on the
+    train items that an open defect record blocks. For each fix arm:
+
+    - the blocked items are removed from its `target_items`. The `targets`
+      stop rule would end the arm NOT LANDED on an item that cannot pass;
+    - an arm whose targets were all blocked is dropped;
+    - an arm with no target, on an issue that a record with blocked items
+      names, is dropped. The planner plans that issue again only with
+      target items that no record blocks.
+
+    Each action is one `defect_guard` event and one line. Every later
+    planner reads the lines (`BatchPlanInput.defect_guard_lines`). A merge,
+    a probe, a measurement and a screening candidate are left as they are.
+    The blocked items stay in every measurement: the guard changes what an
+    arm targets, never what is measured."""
+    blocked: dict[str, list[str]] = {}
+    issues: dict[str, list[str]] = {}
+    for defect in defects:
+        for item_id in defect.blocked_item_ids:
+            blocked.setdefault(item_id, []).append(defect.memory_id)
+        if defect.blocked_item_ids:
+            for issue_id in defect.issue_ids:
+                issues.setdefault(issue_id, []).append(defect.memory_id)
+    if not blocked:
+        return list(items)
+    kept = []
+    for item in items:
+        if not (isinstance(item, ExperimentItem) and isinstance(item.work, FixWork)):
+            kept.append(item)
+            continue
+        work = item.work
+        hit = [t for t in work.target_items if t in blocked]
+        left = [t for t in work.target_items if t not in blocked]
+        if hit:
+            defect_ids = sorted({d for t in hit for d in blocked[t]})
+            if left:
+                action = "targets_removed"
+                line = (
+                    f"{item.id}: removed the target item(s) {_ids(hit)}: the"
+                    f" defect record(s) {_ids(defect_ids)} say that no harness"
+                    " change can make them pass"
+                )
+                kept.append(
+                    item.model_copy(
+                        update={"work": work.model_copy(update={"target_items": left})}
+                    )
+                )
+            else:
+                action = "dropped"
+                line = (
+                    f"dropped {item.id}: the defect record(s) {_ids(defect_ids)}"
+                    f" block every target item ({_ids(hit)}), so no harness"
+                    " change can make them pass"
+                )
+        elif not work.target_items and work.issue_memory_id in issues:
+            defect_ids = sorted(set(issues[work.issue_memory_id]))
+            action = "dropped"
+            line = (
+                f"dropped {item.id}: the defect record(s) {_ids(defect_ids)} name"
+                f" issue {work.issue_memory_id}, and the item names no target"
+                " item. Plan a fix on this issue only with target items that no"
+                " defect record blocks"
+            )
+        else:
+            kept.append(item)
+            continue
+        ctx.log.event(
+            "defect_guard",
+            wave=wave,
+            item_id=item.id,
+            action=action,
+            issue_memory_id=work.issue_memory_id,
+            item_ids=sorted(hit),
+            defect_ids=defect_ids,
+            line=line,
+        )
+        logger.warning("%s", line)
+        ctx.defect_guard_lines.append(line)
     return kept
 
 
@@ -542,6 +695,65 @@ async def _remeasure(ctx: Ctx, item: RemeasureItem) -> ItemOutcome:
     return _outcome(item, "completed", rc_id=item.rc_id)
 
 
+async def _repeat(
+    ctx: Ctx, item: RepeatItem, baseline: BaselineRef, wave: int
+) -> ItemOutcome:
+    """Measure an EXISTING rc again on train items it has stored rows for
+    (`kiln_harness_tuner.repeats`) — **pure code, no agent dispatch**. The
+    measurement runs on a clone, so each sampled item is driven and judged
+    again. `completed` with result=None: evidence about noise, never an
+    arm, never a promotion candidate. An estimate that does not fit the
+    budget ends the item `capped`, with nothing spent. An item that code
+    refuses (the rc is unknown, is itself a clone, is outside the model
+    policy, or has no stored train row) or whose jobs store nothing ends
+    `failed_infra` with the reason."""
+    # Imported here: `repeats` reads `detectability`, which reads `setup`,
+    # which reads this module.
+    from kiln_harness_tuner.repeats import repeat_line, run_repeat
+
+    _set_state(ctx, item.id, "measuring")
+    result = await run_repeat(ctx, item, baseline.rc_id, wave)
+    if result.skipped is not None and result.over_budget:
+        status = "capped"
+    elif result.skipped is not None or not result.rows:
+        status = "failed_infra"
+    else:
+        status = "completed"
+    detail = result.skipped or "; ".join(repeat_line(row) for row in result.rows)
+    if status == "failed_infra" and result.skipped is None:
+        detail = "; ".join(result.notes) or "the repeat stored no row"
+    ctx.log.event("item_detail", item_id=item.id, detail=detail[:600])
+    return _outcome(
+        item,
+        status,
+        rc_id=item.rc_id,
+        repeat=result,
+        infra_error=(
+            ErrorInfo(error_class="provider_error", detail=f"repeat: {detail}"[:600])
+            if status == "failed_infra"
+            else None
+        ),
+    )
+
+
+async def _clone_refusal(ctx: Ctx, item: ExperimentItem) -> str | None:
+    """Why an experiment may not run, when it names a clone or a fork that
+    code made to measure or to probe (`repeats.clone_refusal`) as its
+    parent or as the run config to measure again. None otherwise."""
+    from kiln_harness_tuner.repeats import clone_refusal
+
+    work = item.work
+    named = [
+        getattr(work, "parent_rc_id", None),
+        getattr(work, "existing_rc_id", None),
+    ]
+    for rc_id in dict.fromkeys(r for r in named if r):
+        refusal = await clone_refusal(ctx, rc_id)
+        if refusal is not None:
+            return refusal
+    return None
+
+
 async def _probe(ctx: Ctx, item: ProbeItem, baseline: BaselineRef) -> ItemOutcome:
     """A viability probe: one `claude -p` session answers one
     yes/no question about a mechanism by forking an ephemeral run config and
@@ -553,7 +765,18 @@ async def _probe(ctx: Ctx, item: ProbeItem, baseline: BaselineRef) -> ItemOutcom
     item `completed` with answer `unclear` and the agent's reason as the
     evidence — an unanswered probe is information the planner needs, not an
     infra retry. Only a dispatcher failure is `failed_infra`."""
+    from kiln_harness_tuner.repeats import clone_refusal
+
     _set_state(ctx, item.id, "probing")
+    if (
+        item.parent_rc_id
+        and (made := await clone_refusal(ctx, item.parent_rc_id)) is not None
+    ):
+        # Answered like any probe that cannot run: `unclear`, with the reason.
+        result = ProbeResult(answer="unclear", evidence=made)
+        ctx.log.event("item_probe", item_id=item.id, probe=result.model_dump())
+        ctx.log.event("item_detail", item_id=item.id, detail=f"probe → UNCLEAR: {made}")
+        return _outcome(item, "completed", probe=result)
     await snapshot_memory(ctx, f"{item.id}-probe-before")
     if item.check is not None:
         # A CODE probe: no agent — fork, drive,
@@ -740,6 +963,9 @@ async def _execute_plan_item(
     if isinstance(item, RemeasureItem):
         return await _remeasure(ctx, item)
 
+    if isinstance(item, RepeatItem):
+        return await _repeat(ctx, item, baseline, wave)
+
     if isinstance(item, ProbeItem):
         return await _probe(ctx, item, baseline)
 
@@ -755,6 +981,16 @@ async def _execute_plan_item(
             return refused
         # A successful eval_only item ends "completed" with result=None.
         return _outcome(item, "completed")
+
+    # Before any session or spend, and before the experiment record opens:
+    # a clone that code made to measure is never built on.
+    if (refusal := await _clone_refusal(ctx, item)) is not None:
+        ctx.log.event("item_detail", item_id=item.id, detail=refusal)
+        return _outcome(
+            item,
+            "failed_infra",
+            infra_error=ErrorInfo(error_class="provider_error", detail=refusal),
+        )
 
     if isinstance(item.work, FixWork) and item.work.needs_eval:
         rep = await _run_eval_build(ctx, item.id, item.work.issue_memory_id, baseline)
@@ -776,8 +1012,17 @@ async def _execute_plan_item(
 
     exp_mem = await ctx.memory.open_experiment(item, wave, baseline)
 
-    _set_state(ctx, item.id, "building_rc")
     reused = getattr(item.work, "existing_rc_id", None)
+    if not reused and _names_transform_lever(item) and await _task_is_multi_turn(ctx):
+        # The lever does not apply to this task: no build session is paid
+        # for. This comes after an item's own eval build (with
+        # `--experimental-eval-building`): the record needs the eval's id,
+        # and an item with no record is planned again. That eval measures
+        # the issue, not the fix, so it stays linked to the issue.
+        return await _transform_dead_end(
+            ctx, item, exp_mem, input_transform.MULTI_TURN_REFUSAL, status="refused"
+        )
+    _set_state(ctx, item.id, "building_rc")
     if reused:
         # The run config already exists (a prior run built and
         # measured it and lost only the analysis when that run stopped) — no build
@@ -811,20 +1056,56 @@ async def _execute_plan_item(
     parent_rc_id = baseline.rc_id
     if isinstance(item.work, FixWork) and item.work.parent_rc_id:
         parent_rc_id = item.work.parent_rc_id
+    # The RAG lever (`kiln_harness_tuner.rag_lever`): an arm that names it
+    # must attach a RAG tool its parent does not, and no arm attaches a new
+    # RAG tool whose documents hold an eval item. Code reads the two run
+    # configs and the documents, before any review and any train spend.
+    rag = await _check_rag(ctx, item, exp_mem, parent_rc_id, rc.data.rc_id)
+    if isinstance(rag, ItemOutcome):
+        return rag
+    # The input transform lever (`kiln_harness_tuner.input_transform`): an
+    # arm that names it must change the transform, and no arm changes it on
+    # a multi-turn task. Code reads the two run configs, before any review.
+    transform = await _check_transform(ctx, item, exp_mem, parent_rc_id, rc.data.rc_id)
+    if isinstance(transform, ItemOutcome):
+        return transform
     # What the build added is checked for train-set memorisation
     # BEFORE any train budget is spent on it (`kiln_harness_tuner.generality`), and
     # its whole text for eval text (`kiln_harness_tuner.judge_copy`),
     # and for names it does not attach
-    # (`kiln_harness_tuner.reference_check`).
+    # (`kiln_harness_tuner.reference_check`), and its size against its
+    # parent's (`kiln_harness_tuner.growth`).
     reviewed = await _review_build(
         ctx, item, baseline, exp_mem, parent_rc_id, rc.data, reused=bool(reused)
     )
     if isinstance(reviewed, ItemOutcome):
         return reviewed
     rc_id = reviewed.rc_id
+    if rc_id != rc.data.rc_id:
+        # The one rebuild is a new run config: the same check on it.
+        transform = await _check_transform(ctx, item, exp_mem, parent_rc_id, rc_id)
+        if isinstance(transform, ItemOutcome):
+            return transform
+        rag = await _check_rag(ctx, item, exp_mem, parent_rc_id, rc_id)
+        if isinstance(rag, ItemOutcome):
+            return rag
+
+    if rag is not None and is_efficiency(ctx.objective):
+        # Under speed or cost, the arm would win on a cost and a latency that
+        # leave out its searches (`rag_lever.NOT_MEASURED`). It ends before
+        # any train spend. Apart from the sub-agent guard: join the two in
+        # one "metric not measured" rule when both are merged.
+        return await _rag_dead_end(
+            ctx,
+            item,
+            exp_mem,
+            f"{rag_lever.NOT_MEASURED} (objective {ctx.objective})",
+            rc_id=rc_id,
+            status="not_measured",
+        )
     # Promotion on a tie (`kiln_harness_tuner.tie`): the technique document
-    # that the build named, read by code. An arm whose technique says "Keep
-    # it." need not show a gain to reach the val gate.
+    # that the plan and the build named, read by code. An arm whose technique
+    # says "Keep it." need not show a gain to reach the val gate.
     keep = _keep_arm(ctx, item, reviewed, reused=bool(reused))
 
     _set_state(ctx, item.id, "measuring")
@@ -837,9 +1118,57 @@ async def _execute_plan_item(
     measurement = await _measure_arm(
         ctx, item, rc_id, parent_rc_id, baseline, keep=keep is not None
     )
-    stopped = await _stopped_arm(ctx, item, rc_id, exp_mem, measurement)
+    # The plan's named items graded on the rows just judged, and the fix
+    # check (`kiln_harness_tuner.predictions`): caution on the record, for
+    # the analyzer and for the next planner. It changes no rule below.
+    grade = _grade_arm(ctx, item, rc_id, measurement)
+    stopped = await _stopped_arm(ctx, item, rc_id, exp_mem, measurement, grade)
     if stopped is not None:
         return stopped
+    rag_line = None
+    if rag is not None:
+        # The arm attached a new RAG tool: is its search called? Read from
+        # the train rows the measurement just stored, at no cost.
+        applied = await _rag_applied(ctx, item, rc_id, rag)
+        if applied.status == "not_applied":
+            out = await _rag_dead_end(
+                ctx, item, exp_mem, applied.reason, rc_id=rc_id, status="not_applied"
+            )
+            out.measurement = measurement_summary(measurement)
+            return out
+        rag_line = f"rag: {rag.line}; {applied.reason}"
+        ctx.log.event(
+            "rag",
+            item_id=item.id,
+            rc_id=rc_id,
+            status=applied.status,
+            line=f"rag {rc_id}: {applied.reason}",
+        )
+    transform_line = None
+    if transform is not None:
+        # The arm changed the transform: did it reach the calls? Read from
+        # the train rows the measurement just stored, at no cost.
+        applied = await _transform_applied(ctx, item, rc_id, parent_rc_id)
+        # Only an arm of this lever ends on it. Another arm can change the
+        # transform by accident (a copy with one more blank line): its own
+        # lever is what the measurement is about, so its verdict is a note.
+        if applied.status == "not_applied" and _names_transform_lever(item):
+            out = await _transform_dead_end(
+                ctx, item, exp_mem, applied.reason, rc_id=rc_id, status="not_applied"
+            )
+            out.measurement = measurement_summary(measurement)
+            return out
+        transform_line = f"input transform: {transform}; {applied.reason}"
+        ctx.log.event(
+            "input_transform",
+            item_id=item.id,
+            rc_id=rc_id,
+            status=applied.status,
+            line=f"input transform {rc_id}: {applied.reason}",
+        )
+        ctx.log.event(
+            "item_detail", item_id=item.id, detail=f"input transform: {applied.reason}"
+        )
     try:
         bundle = await ctx.analyzer.run_experiment_analysis(
             item,
@@ -878,6 +1207,7 @@ async def _execute_plan_item(
     if measurement.latency is not None or measurement.cost is not None:
         bundle.latency = measurement.latency  # the engine's paired timing
         bundle.cost = measurement.cost
+    bundle.label_spreads = await _label_spreads(ctx, item, rc_id, parent_rc_id, bundle)
     ctx.log.event(
         "arm_results",
         item_id=item.id,
@@ -887,6 +1217,7 @@ async def _execute_plan_item(
         latency=dump_or_none(bundle.latency),
         cost=dump_or_none(bundle.cost),
         errors=[error.model_dump(mode="json") for error in bundle.errors],
+        label_spreads=[row.model_dump(mode="json") for row in bundle.label_spreads],
     )
 
     if not bundle.per_eval and bundle.errors:
@@ -898,63 +1229,11 @@ async def _execute_plan_item(
         failed = AgentResult(status="failed_infra", data=None, error=bundle.errors[0])
         return await _infra_outcome(ctx, item, failed, exp_mem, rc_id=rc_id)
 
-    # The code-composed lines on the record the planner reads. They are
-    # known now, so the analyzer is told the room they leave it.
-    code_lines = [f"measurement: {measurement.line}"]
-    if bundle.latency is not None or bundle.cost is not None:
-        code_lines += [
-            latency_line("latency", bundle.latency),
-            latency_line("cost", bundle.cost),
-        ]
-    else:
-        code_lines += passive_lines(bundle)
-    try:
-        room = await ctx.memory.analyzer_room(exp_mem, code_lines)
-    except Exception:  # noqa: BLE001 — the room is advice; the clamp still holds
-        logger.warning(
-            "item %s: could not read the record to size the analyzer's room",
-            item.id,
-            exc_info=True,
-        )
-        room = FALLBACK_ANALYZER_ROOM
-    content_budget = max(room, MIN_ANALYZER_ROOM)
-
-    _set_state(ctx, item.id, "analyzing")
-    await snapshot_memory(ctx, f"{item.id}-analysis-before")
-    res = await call_with_retries(
-        ctx.dispatch.analyze_experiment_results,
-        AnalysisInput(
-            item=item,
-            rc_id=rc_id,
-            bundle=bundle,
-            experiment_memory_id=exp_mem,
-            speed_rule=speed_rule_text(ctx.objective) if efficiency else None,
-            tie_rule=(
-                tie.tie_rule_text(keep.technique_id or "") if keep is not None else None
-            ),
-            reference_findings=list(ctx.reference_findings.get(item.id, [])),
-            content_budget=content_budget,
-        ),
-        backoffs=ITEM_DISPATCH_BACKOFFS,
-        sleep=ctx.sleep,
-        log=ctx.log,
-        source="analyze_experiment_results",
-        item_id=item.id,
-    )
-    await snapshot_memory(ctx, f"{item.id}-analysis-after")
-    ctx.log.event(
-        "spend",
-        item_id=item.id,
-        source="analyze_experiment_results",
-        lane=SUBSCRIPTION_LANE,
-        tokens=res.usage.tokens,
-    )
-    if res.data is None:
-        return await _infra_outcome(ctx, item, res, exp_mem, rc_id=rc_id)
-
     # `successful` is the ticket into the val gate, and the code
     # rule is its floor — the analyzer keeps its interpretation and may veto,
-    # never promote past the numbers (`successful` = analyzer AND rule).
+    # never promote past the numbers (`successful` = analyzer AND rule). The
+    # rule reads only the measured rows, so code applies it now: its
+    # `verdict:` line is then in `code_lines` before the room is sized.
     from kiln_harness_tuner.orchestrator import (
         eval_weights,
     )  # the orchestrator imports us
@@ -985,6 +1264,8 @@ async def _execute_plan_item(
             rule_ok=tie_verdict.ok,
             reasons=tie_verdict.reasons,
         )
+        # Tie wins: the arm is judged by "not worse", so a thin gain is not
+        # "unverified" for it (`SuccessVerdict.unverified` stays None).
         if tie_verdict.ok:
             verdict, on_tie = tie_verdict, True
         else:
@@ -995,6 +1276,100 @@ async def _execute_plan_item(
                 [f"not worse on train: no — {r}" for r in tie_verdict.reasons]
                 + [f"no gain either: {r}" for r in verdict.reasons],
             )
+
+    # The code-composed lines on the record the planner reads. They are
+    # known now, so the analyzer is told the room they leave it.
+    code_lines = [f"measurement: {measurement.line}"]
+    # Too few items differ for a win or a loss
+    # (`kiln_harness_tuner.thin_evidence`). Dropped below when the analyzer
+    # vetoes for a reason of its own: dropping a line only frees room.
+    verdict_line = (
+        f"verdict: {verdict.unverified}" if verdict.unverified is not None else None
+    )
+    if verdict_line is not None:
+        code_lines.append(verdict_line)
+    if transform_line is not None:
+        code_lines.append(transform_line)
+    if rag_line is not None:
+        code_lines.append(rag_line)
+    if bundle.latency is not None or bundle.cost is not None:
+        code_lines += [
+            latency_line("latency", bundle.latency),
+            latency_line("cost", bundle.cost),
+        ]
+    else:
+        code_lines += passive_lines(bundle)
+    # The graded prediction and the fix check are code's lines too: they are
+    # in the room that the analyzer is told, and the clamp keeps them.
+    if grade is not None:
+        code_lines += grade.lines
+    try:
+        room = await ctx.memory.analyzer_room(exp_mem, code_lines)
+    except Exception:  # noqa: BLE001 — the room is advice; the clamp still holds
+        logger.warning(
+            "item %s: could not read the record to size the analyzer's room",
+            item.id,
+            exc_info=True,
+        )
+        room = FALLBACK_ANALYZER_ROOM
+    content_budget = max(room, MIN_ANALYZER_ROOM)
+
+    _set_state(ctx, item.id, "analyzing")
+    from kiln_harness_tuner.repeats import rows_for as repeat_rows_for
+
+    await snapshot_memory(ctx, f"{item.id}-analysis-before")
+    res = await call_with_retries(
+        ctx.dispatch.analyze_experiment_results,
+        AnalysisInput(
+            item=item,
+            rc_id=rc_id,
+            bundle=bundle,
+            experiment_memory_id=exp_mem,
+            speed_rule=speed_rule_text(ctx.objective) if efficiency else None,
+            tie_rule=(
+                tie.tie_rule_text(keep.technique_id or "") if keep is not None else None
+            ),
+            reference_findings=list(ctx.reference_findings.get(item.id, [])),
+            train_repeats=repeat_rows_for(
+                list(ctx.train_repeats),
+                {rc_id, parent_rc_id, baseline.rc_id},
+                {row.eval_id for row in bundle.per_eval},
+            ),
+            prediction=grade,
+            content_budget=content_budget,
+        ),
+        backoffs=ITEM_DISPATCH_BACKOFFS,
+        sleep=ctx.sleep,
+        log=ctx.log,
+        source="analyze_experiment_results",
+        item_id=item.id,
+    )
+    await snapshot_memory(ctx, f"{item.id}-analysis-after")
+    ctx.log.event(
+        "spend",
+        item_id=item.id,
+        source="analyze_experiment_results",
+        lane=SUBSCRIPTION_LANE,
+        tokens=res.usage.tokens,
+    )
+    if res.data is None:
+        return await _infra_outcome(ctx, item, res, exp_mem, rc_id=rc_id)
+    store_failure_notes(
+        ctx,
+        res.data.failure_notes,
+        run_config_id=rc_id,
+        by="analyze_experiment_results",
+        source=item.id,
+        also_read=[
+            rc
+            for rc in (
+                getattr(item.work, "parent_rc_id", None),
+                baseline.rc_id,
+            )
+            if rc
+        ],
+    )
+
     ctx.log.event(
         "success_rule",
         item_id=item.id,
@@ -1002,7 +1377,22 @@ async def _execute_plan_item(
         rule_ok=verdict.ok,
         reasons=verdict.reasons,
         on_tie=on_tie,
+        unverified=verdict.unverified,
     )
+    # Too few items differ for a win or a loss
+    # (`kiln_harness_tuner.thin_evidence`). Code owns this field: whatever the
+    # analyzer returned in it is replaced. The record gets `— UNVERIFIED`,
+    # not `— REFUTED`, and the reason on a `verdict:` line. An analyzer veto
+    # for a reason of its own (a regression, holes, a dominated merge) stays
+    # a refutation: only a veto with no reason, or a prediction miss, is
+    # about the size of the gain.
+    own_veto = not res.data.successful and res.data.veto_reason not in (
+        None,
+        "prediction_miss",
+    )
+    res.data.unverified_reason = None if own_veto else verdict.unverified
+    if own_veto and verdict_line is not None:
+        code_lines.remove(verdict_line)
     if res.data.successful and not verdict.ok:
         logger.warning(
             "item %s: analyzer said successful, code rule says no — %s",
@@ -1047,6 +1437,15 @@ async def _execute_plan_item(
         )
         ctx.log.event("veto_overridden", item_id=item.id, veto_reason="prediction_miss")
 
+    if (
+        res.data.unverified_reason is not None
+        and not res.data.findings.rstrip().endswith(res.data.unverified_reason)
+    ):
+        # The analyzer already said "not successful": the override above did
+        # not run, so the reason is not in the findings yet.
+        res.data.findings = (
+            res.data.findings.rstrip() + "\n\n[code rule] " + res.data.unverified_reason
+        )
     res.data.memory_content = (
         res.data.memory_content.rstrip() + "\n" + "\n".join(code_lines)
     )
@@ -1064,7 +1463,351 @@ async def _execute_plan_item(
         result=res.data,
     )
     done.measurement = measurement_summary(measurement)
+    done.prediction = grade
     return done
+
+
+@dataclass(frozen=True)
+class RagChange:
+    """The RAG tools an arm attaches and its parent does not: one line for
+    the record, and the names the model calls the search tools by."""
+
+    line: str
+    tool_names: frozenset[str]
+
+
+def _names_rag_lever(item: ExperimentItem) -> bool:
+    return (
+        isinstance(item.work, FixWork)
+        and item.work.technique.strip().lower() == rag_lever.LEVER
+    )
+
+
+async def _rag_dead_end(
+    ctx: Ctx,
+    item: ExperimentItem,
+    exp_mem: str,
+    reason: str,
+    *,
+    status: str,
+    rc_id: str | None = None,
+) -> ItemOutcome:
+    """End an arm on the RAG lever's own rules: a dead end, with the reason
+    on the record, in the wave log and on the item."""
+    if status != "not_applied":
+        reason = f"rag: {reason}"
+    elif not reason.startswith("lever not applied: "):
+        reason = f"lever not applied: {reason}"
+    await _experiment_write(
+        ctx, item.id, "mark_dead_end", ctx.memory.mark_dead_end(exp_mem, reason[:200])
+    )
+    ctx.log.event(
+        "rag",
+        item_id=item.id,
+        rc_id=rc_id,
+        status=status,
+        line=f"rag {rc_id or item.id}: {reason}",
+    )
+    ctx.log.event("item_detail", item_id=item.id, detail=f"dead end: {reason}")
+    return _outcome(item, "dead_end", rc_id=rc_id, experiment_memory_id=exp_mem)
+
+
+async def _rag_unchecked(
+    ctx: Ctx, item: ExperimentItem, exp_mem: str, rc_id: str, exc: Exception
+) -> ItemOutcome:
+    """The RAG check could not read what it checks: the item fails as
+    infra, before any train spend, and a later wave can try again."""
+    ctx.log.event("rag_check_unavailable", rc_id=rc_id, error=repr(exc)[:200])
+    error = ErrorInfo(
+        error_class="provider_error",
+        detail=f"the RAG check could not read run config {rc_id}: {exc!r}"[:500],
+    )
+    await _experiment_write(
+        ctx, item.id, "mark_failed", ctx.memory.mark_failed(exp_mem, error)
+    )
+    return _outcome(
+        item,
+        "failed_infra",
+        rc_id=rc_id,
+        experiment_memory_id=exp_mem,
+        infra_error=error,
+    )
+
+
+async def _check_rag(
+    ctx: Ctx, item: ExperimentItem, exp_mem: str, parent_rc_id: str, rc_id: str
+) -> ItemOutcome | RagChange | None:
+    """The RAG lever's rules on a built run config, read by code from the
+    two run configs and from the documents on disk.
+
+    - The item names the lever (`technique: rag`) and the run config
+      attaches no RAG tool that its parent does not: a dead end, "lever not
+      applied".
+    - A new RAG tool is not a RAG config of the project: a dead end.
+    - A document that a new RAG tool searches holds the whole input of an
+      eval item (`rag_lever.scan_documents`): a dead end, before any train
+      spend. The reason names documents, never an item.
+    - Else, for an arm that attaches a new RAG tool: the change in one
+      line, with the document check's line. The caller checks the traces
+      after the measurement.
+    - No new RAG tool, and the item names another lever: None.
+
+    The check runs for every lever, so an arm that attaches an existing
+    RAG tool under `tool_config` is held to the same rule. When Kiln cannot
+    list the run configs or read a RAG config, the item fails as infra:
+    the check fails closed. A parent that the listing does not hold counts
+    as one with no RAG tool."""
+    from kiln_harness_tuner.probes import task_run_configs
+
+    try:
+        rows = {str(r.get("id")): r for r in await task_run_configs(ctx)}
+    except KilnError as exc:
+        # Fail closed: an arm whose RAG tools cannot be read could search
+        # a document that holds an eval item.
+        return await _rag_unchecked(ctx, item, exp_mem, rc_id, exc)
+    if rc_id not in rows:
+        # A run config the listing does not hold cannot be measured either:
+        # the measurement reports it.
+        ctx.log.event("rag_check_unavailable", rc_id=rc_id, error="not listed")
+        return None
+    parent_row = rows.get(parent_rc_id) or {}
+    parent = parent_row.get("run_config_properties")
+    child = rows[rc_id].get("run_config_properties")
+    added = rag_lever.added_tools(parent, child)
+    if not added:
+        if not _names_rag_lever(item):
+            return None
+        return await _rag_dead_end(
+            ctx,
+            item,
+            exp_mem,
+            f"the item's technique is {rag_lever.LEVER}, but {rc_id} attaches no"
+            f" RAG tool that its parent ({parent_rc_id}) does not attach",
+            rc_id=rc_id,
+            status="not_applied",
+        )
+    project = f"/api/projects/{ctx.target.project_id}"
+    root = Path(ctx.target.project_path).expanduser().resolve()
+    lines: list[str] = []
+    names: set[str] = set()
+    for tool_id in added:
+        rag_id = rag_lever.rag_config_id(tool_id)
+        try:
+            config = await ctx.kiln.call("GET", f"{project}/rag_configs/{rag_id}")
+        except KilnError as exc:
+            if not (isinstance(exc, KilnAPIError) and exc.status_code == 404):
+                return await _rag_unchecked(ctx, item, exp_mem, rc_id, exc)
+            config = None
+        if not isinstance(config, dict):
+            return await _rag_dead_end(
+                ctx,
+                item,
+                exp_mem,
+                f"{tool_id} is not a RAG config of the project",
+                rc_id=rc_id,
+                status="refused",
+            )
+        extractor = config.get("extractor_config")
+        extractor_id = (
+            extractor.get("id") if isinstance(extractor, dict) else None
+        ) or config.get("extractor_config_id")
+        findings = await asyncio.to_thread(
+            rag_lever.check_documents,
+            root,
+            ctx.target.task_id,
+            str(extractor_id or ""),
+            config.get("tags"),
+        )
+        if findings.block is not None:
+            return await _rag_dead_end(
+                ctx,
+                item,
+                exp_mem,
+                f"{tool_id}: {findings.block}",
+                rc_id=rc_id,
+                status="blocked",
+            )
+        names.add(str(config.get("tool_name") or ""))
+        lines.append(f"{rag_lever.describe(config)}; {findings.line}")
+        if findings.flag is not None:
+            # From held-out items too: the wave log only, never a record.
+            ctx.log.event(
+                "rag_reference_flag",
+                item_id=item.id,
+                rc_id=rc_id,
+                tool_id=tool_id,
+                line=f"rag {rc_id}: {findings.flag}",
+            )
+    line = "adds " + " | ".join(lines)
+    ctx.log.event(
+        "rag",
+        item_id=item.id,
+        rc_id=rc_id,
+        parent_rc_id=parent_rc_id,
+        status="changed",
+        tool_ids=list(added),
+        line=f"rag {rc_id}: {line}",
+    )
+    ctx.log.event("item_detail", item_id=item.id, detail=f"rag: {line}")
+    return RagChange(line=line, tool_names=frozenset(n for n in names if n))
+
+
+async def _rag_applied(
+    ctx: Ctx, item: ExperimentItem, rc_id: str, change: RagChange
+) -> LeverVerdict:
+    """Is the new search tool called? The trace of each stored train row of
+    the arm, over the evals the item targets (`rag_lever.applied_verdict`).
+    Rows that cannot be read leave the lever unverified."""
+    from kiln_harness_tuner.analysis import _runs_by_item
+    from kiln_harness_tuner.orchestrator import _active_evals
+
+    wanted = {t.eval_id for t in item.evaluation_target}
+    runs: dict[str, dict] = {}
+    try:
+        for eval_def, config_id in await _active_evals(ctx):
+            eval_id = str(eval_def["id"])
+            if wanted and eval_id not in wanted:
+                continue
+            rows = await ctx.analyzer.stored_results(eval_id, config_id, rc_id, "train")
+            for item_id, run in _runs_by_item(rows).items():
+                runs[f"{eval_id}:{item_id}"] = run
+    except Exception as exc:  # the verdict is then "unverified", never a stop
+        ctx.log.event("rag_check_unavailable", rc_id=rc_id, error=repr(exc)[:200])
+    return rag_lever.applied_verdict(runs, set(change.tool_names))
+
+
+def _names_transform_lever(item: ExperimentItem) -> bool:
+    return (
+        isinstance(item.work, FixWork)
+        and item.work.technique.strip().lower() == input_transform.LEVER
+    )
+
+
+async def _task_is_multi_turn(ctx: Ctx) -> bool:
+    from kiln_harness_tuner.job_drives import driver_for
+
+    return await driver_for(ctx).multi_turn()
+
+
+async def _transform_dead_end(
+    ctx: Ctx,
+    item: ExperimentItem,
+    exp_mem: str,
+    reason: str,
+    *,
+    status: str,
+    rc_id: str | None = None,
+) -> ItemOutcome:
+    """End an arm on the input transform lever's own rules: a dead end, with
+    the reason on the record, in the wave log and on the item."""
+    reason = reason.removeprefix("lever not applied: ")
+    if status == "not_applied":
+        reason = f"lever not applied: {reason}"
+    else:
+        reason = f"input transform: {reason}"
+    await _experiment_write(
+        ctx, item.id, "mark_dead_end", ctx.memory.mark_dead_end(exp_mem, reason[:200])
+    )
+    ctx.log.event(
+        "input_transform",
+        item_id=item.id,
+        rc_id=rc_id,
+        status=status,
+        line=f"input transform {rc_id or item.id}: {reason}",
+    )
+    ctx.log.event("item_detail", item_id=item.id, detail=f"dead end: {reason}")
+    return _outcome(item, "dead_end", rc_id=rc_id, experiment_memory_id=exp_mem)
+
+
+async def _check_transform(
+    ctx: Ctx, item: ExperimentItem, exp_mem: str, parent_rc_id: str, rc_id: str
+) -> ItemOutcome | str | None:
+    """The input transform lever's rules on a built run config, read by
+    code from the two run configs.
+
+    - The arm changes the transform and the task is multi-turn: a dead end.
+      The lever applies to single-turn tasks only.
+    - The item names the lever (`technique: input_transform`) and the
+      transform is the parent's: a dead end, "lever not applied".
+    - The arm changes the transform: the change, in one line (the parent's
+      template size and the arm's). The caller checks the drives later.
+    - No change, and the item names another lever: None.
+
+    A run config that cannot be read is logged, and the item goes on: the
+    gateway made the same checks when the run config was created."""
+    try:
+        parent = await rc_props(ctx, parent_rc_id)
+        child = await rc_props(ctx, rc_id)
+    except Exception as exc:
+        ctx.log.event(
+            "input_transform_check_unavailable", rc_id=rc_id, error=repr(exc)[:200]
+        )
+        return None
+    if not input_transform.changed(parent, child):
+        if not _names_transform_lever(item):
+            return None
+        return await _transform_dead_end(
+            ctx,
+            item,
+            exp_mem,
+            f"the item's technique is {input_transform.LEVER}, but the input"
+            f" transform of {rc_id} is its parent's ({parent_rc_id})",
+            rc_id=rc_id,
+            status="not_applied",
+        )
+    if await _task_is_multi_turn(ctx):
+        return await _transform_dead_end(
+            ctx,
+            item,
+            exp_mem,
+            f"{input_transform.MULTI_TURN_REFUSAL}; {rc_id} changes the transform"
+            f" of its parent ({parent_rc_id})",
+            rc_id=rc_id,
+            status="refused",
+        )
+    line = input_transform.change_line(parent, child)
+    ctx.log.event(
+        "input_transform",
+        item_id=item.id,
+        rc_id=rc_id,
+        parent_rc_id=parent_rc_id,
+        status="changed",
+        line=f"input transform {rc_id}: changed — {line}",
+    )
+    ctx.log.event(
+        "item_detail", item_id=item.id, detail=f"input transform: changed — {line}"
+    )
+    return line
+
+
+async def _transform_applied(
+    ctx: Ctx, item: ExperimentItem, rc_id: str, parent_rc_id: str
+) -> LeverVerdict:
+    """Did the changed transform reach the calls? The first user message of
+    each stored train row of the arm against its parent's on the same item,
+    over the evals the item targets (`input_transform.applied_verdict`).
+    Rows that cannot be read leave the lever unverified."""
+    from kiln_harness_tuner.analysis import _runs_by_item
+    from kiln_harness_tuner.orchestrator import _active_evals
+
+    wanted = {t.eval_id for t in item.evaluation_target}
+    mine: dict[str, str] = {}
+    parents: dict[str, str] = {}
+    try:
+        for eval_def, config_id in await _active_evals(ctx):
+            eval_id = str(eval_def["id"])
+            if wanted and eval_id not in wanted:
+                continue
+            for rc, found in ((rc_id, mine), (parent_rc_id, parents)):
+                rows = await ctx.analyzer.stored_results(
+                    eval_id, config_id, rc, "train"
+                )
+                found.update(input_transform.user_messages(_runs_by_item(rows).items()))
+    except Exception as exc:  # the verdict is then "unverified", never a stop
+        ctx.log.event(
+            "input_transform_check_unavailable", rc_id=rc_id, error=repr(exc)[:200]
+        )
+    return input_transform.applied_verdict(parents, mine)
 
 
 async def _build_rc(
@@ -1143,17 +1886,23 @@ async def _note_generality(ctx: Ctx, exp_mem: str, finding: str) -> None:
 
 
 async def _check(
-    ctx: Ctx, item: ExperimentItem, rc_id: str, parent_rc_id: str
+    ctx: Ctx,
+    item: ExperimentItem,
+    rc_id: str,
+    parent_rc_id: str,
+    review: bool = True,
 ) -> GeneralityCheck:
     """One generality check, logged: a `generality` event per check, and a
     detail line on the item when there was something to review. The item
-    is REVIEWING only while a review session runs."""
+    is REVIEWING only while a review session runs. `review=False`: the
+    free pre-checks only."""
     check = await check_generality(
         ctx,
         item,
         rc_id,
         parent_rc_id,
         before_review=lambda: _set_state(ctx, item.id, "reviewing"),
+        review=review,
     )
     ctx.log.event(
         "generality",
@@ -1216,6 +1965,47 @@ async def _check_copies(
             "item_detail",
             item_id=item.id,
             detail=f"judge copy: {check.status} — {check.summary}",
+        )
+    return check
+
+
+async def _note_growth(ctx: Ctx, exp_mem: str, finding: str) -> None:
+    try:
+        await ctx.memory.record_growth(exp_mem, finding)
+    except Exception as exc:  # the finding is in the wave log either way
+        ctx.log.event(
+            "memory_write_failed",
+            write="growth",
+            what="the growth limit's finding",
+            exp_mem_id=exp_mem,
+            error=repr(exc),
+        )
+
+
+async def _check_growth(
+    ctx: Ctx, item: ExperimentItem, rc_id: str, parent_rc_id: str
+) -> GrowthCheck:
+    """One growth check, logged like the judge-copy check: a `growth` event
+    per check, and a `growth:` detail line on the item when the build is
+    over the limit or the check could not read something."""
+    check = await check_growth(ctx, rc_id, parent_rc_id)
+    told = check.status != "within"
+    ctx.log.event(
+        "growth",
+        item_id=item.id,
+        rc_id=rc_id,
+        status=check.status,
+        added_chars=check.added_chars,
+        findings=list(check.findings),
+        note=check.note,
+        line=f"growth {rc_id}: {check.status}"
+        + (f" — {check.summary}" if told else ""),
+    )
+    if told:
+        ctx.log.event(
+            "item_detail",
+            item_id=item.id,
+            detail=f"growth: {check.status} — {check.summary}",
         )
     return check
 
@@ -1330,12 +2120,22 @@ async def _review_build(
     `refuse` it joins the one rebuild like the other two; under `off` the
     check does not run.
 
+    A fourth check (`kiln_harness_tuner.growth`) compares the size of the
+    build's harness text with its parent's. A build over the limit joins
+    the one rebuild like the first two.
+
     A `reused` run config (`existing_rc_id`) is checked too: a check cut by
     a stopped run can leave one unchecked. It is never rebuilt — reuse means
     "measure this exact run config", and a rebuild has none of the stored
     rows it was reused for — so a finding ends the item a dead end."""
+    # The free checks first. A build over the growth limit is rebuilt
+    # whatever the review says, so the review session is not paid for it:
+    # the generality check runs its free pre-checks only.
+    growth = await _check_growth(ctx, item, built.rc_id, parent_rc_id)
     copies = await _check_copies(ctx, item, built.rc_id, baseline.rc_id)
-    first = await _check(ctx, item, built.rc_id, parent_rc_id)
+    first = await _check(
+        ctx, item, built.rc_id, parent_rc_id, review=growth.status != "over"
+    )
     refs = await _check_references(ctx, item, built.rc_id, parent_rc_id)
     refuse = ctx.reference_check == "refuse"
     if first.note and first.status != "leaked":
@@ -1344,8 +2144,11 @@ async def _review_build(
         await _note_judge_copy(ctx, exp_mem, copies.note)
     if refs is not None and refs.note and refs.status != "found":
         await _note_references(ctx, exp_mem, refs.note)
+    if growth.note and growth.status != "over":
+        await _note_growth(ctx, exp_mem, growth.note)
     leaked_first = first.status == "leaked"
     copied_first = copies.status == "copied"
+    grew_first = growth.status == "over"
     refused_first = refuse and _found(refs)
     # Under `warn` the line waits for the outcome: a rebuild for another
     # check replaces the run config, and the one line must say what the
@@ -1361,7 +2164,7 @@ async def _review_build(
             dangling += f" ({refs.note})"
         if warned_first:
             dangling += "; a warning, not a refusal"
-    if not leaked_first and not copied_first and not refused_first:
+    if not (leaked_first or copied_first or refused_first or grew_first):
         if warned_first:
             await _note_references(ctx, exp_mem, dangling)
         return built
@@ -1371,12 +2174,15 @@ async def _review_build(
     copied = f"{which} {built.rc_id} copies eval text ({copies.summary})"
     if copies.note:
         copied += f" ({copies.note})"
+    grew = f"{which} {built.rc_id} is over the growth limit ({growth.summary})"
 
     async def note_first(suffix: str) -> None:
         if leaked_first:
             await _note_generality(ctx, exp_mem, f"{leaked}; {suffix}")
         if copied_first:
             await _note_judge_copy(ctx, exp_mem, f"{copied}; {suffix}")
+        if grew_first:
+            await _note_growth(ctx, exp_mem, f"{grew}; {suffix}")
         if refused_first or warned_first:
             await _note_references(ctx, exp_mem, f"{dangling}; {suffix}")
 
@@ -1390,6 +2196,10 @@ async def _review_build(
                     leaked_first,
                 ),
                 ("judge copy: the reused run config copies eval text", copied_first),
+                (
+                    "growth: the reused run config is over the growth limit",
+                    grew_first,
+                ),
                 (
                     "reference check: the reused run config names what it does"
                     " not attach",
@@ -1415,6 +2225,7 @@ async def _review_build(
             rejected_rc_id=built.rc_id,
             generality_findings=list(first.leaks) if leaked_first else [],
             judge_copy_findings=list(copies.findings) if copied_first else [],
+            growth_findings=list(growth.findings) if grew_first else [],
             reference_findings=list(refs.findings)
             if refs is not None and refused_first
             else [],
@@ -1430,6 +2241,8 @@ async def _review_build(
                 if leaked_first
                 else "judge copy"
                 if copied_first
+                else "growth"
+                if grew_first
                 else "reference check"
             )
             await _experiment_write(
@@ -1447,11 +2260,15 @@ async def _review_build(
         return await _infra_outcome(ctx, item, rebuilt, exp_mem, rc_id=built.rc_id)
     await _record_build(ctx, item, exp_mem, rebuilt.data, rebuild=True)
     new_rc = rebuilt.data.rc_id
+    growth2 = await _check_growth(ctx, item, new_rc, parent_rc_id)
     copies2 = await _check_copies(ctx, item, new_rc, baseline.rc_id)
-    second = await _check(ctx, item, new_rc, parent_rc_id)
+    second = await _check(
+        ctx, item, new_rc, parent_rc_id, review=growth2.status != "over"
+    )
     refs2 = await _check_references(ctx, item, new_rc, parent_rc_id)
     leaked_again = second.status == "leaked"
     copied_again = copies2.status == "copied"
+    grew_again = growth2.status == "over"
     refused_again = refuse and _found(refs2)
     # The record: what each check found on the first build, and what it
     # found on the rebuild.
@@ -1497,6 +2314,27 @@ async def _review_build(
         )
     elif copies2.note:
         await _note_judge_copy(ctx, exp_mem, copies2.note)
+    if grew_first and grew_again:
+        await _note_growth(
+            ctx,
+            exp_mem,
+            f"{grew}; the rebuild {new_rc} is still over the limit ({growth2.summary})",
+        )
+    elif grew_first:
+        await _note_growth(
+            ctx,
+            exp_mem,
+            f"{grew}; rebuilt once as {new_rc} — "
+            + (growth2.note if growth2.status == "unchecked" else "within the limit"),
+        )
+    elif grew_again:
+        await _note_growth(
+            ctx,
+            exp_mem,
+            f"the rebuild {new_rc} is over the growth limit ({growth2.summary})",
+        )
+    elif growth2.note:
+        await _note_growth(ctx, exp_mem, growth2.note)
     if refs2 is not None:
         dangling2 = f"the rebuild {new_rc} names what it does not attach"
         if (refused_first and refused_again) or (warned_first and _found(refs2)):
@@ -1536,6 +2374,12 @@ async def _review_build(
             "judge copy: still copies eval text after one rebuild"
             if copied_first
             else "judge copy: the rebuild copies eval text"
+        )
+    if grew_again:
+        reasons.append(
+            "growth: still over the growth limit after one rebuild"
+            if grew_first
+            else "growth: the rebuild is over the growth limit"
         )
     if refused_again:
         reasons.append(
@@ -1637,6 +2481,42 @@ def _keep_arm(
     return stance
 
 
+async def _label_spreads(
+    ctx: Ctx,
+    item: ExperimentItem,
+    rc_id: str,
+    parent_rc_id: str,
+    bundle: AnalysisBundle,
+) -> list[LabelSpread]:
+    """The analysis table's `label_spreads`, for a classifier task
+    (`kiln_harness_tuner.label_spread`): the spread of the labels that the
+    candidate gave on the train items of the evals of this table, then the
+    spread that its parent gave. Train only. Empty, with no read of the
+    server, for a task that is not a classifier. Advisory: a failure gives
+    no row and an event, and the item goes on to its analysis."""
+    try:
+        if not load_setup(ctx).fields:
+            return []
+        evals: list[tuple[str, str]] = []
+        for eval_id in dict.fromkeys(row.eval_id for row in bundle.per_eval):
+            eval_def = await ctx.analyzer.fetch_eval(eval_id)
+            evals.append((eval_id, ctx.analyzer.default_eval_config_id(eval_def)))
+        rows: list[LabelSpread] = []
+        for rc, role in ((rc_id, "candidate"), (parent_rc_id, "parent")):
+            found = await run_config_spreads(ctx, rc, role, evals)  # type: ignore[arg-type]
+            if role == "candidate":
+                log_spreads(ctx, rc, "candidate", found, load_setup(ctx).note)
+            rows += found
+        return rows
+    except ProviderQuotaError:
+        raise
+    except Exception as exc:
+        ctx.log.event(
+            "label_spread_failed", item_id=item.id, rc=rc_id, error=str(exc)[:300]
+        )
+        return []
+
+
 async def _measure_arm(
     ctx: Ctx,
     item: ExperimentItem,
@@ -1724,12 +2604,45 @@ async def _measure_arm(
     return measured
 
 
+def _grade_arm(
+    ctx: Ctx, item: ExperimentItem, rc_id: str, m: Measured
+) -> PredictionGrade | None:
+    """The arm's graded prediction and fix check on the rows the engine
+    judged, logged (`prediction_grade`) and kept for the next planner
+    (`BatchPlanInput.graded_predictions`). None when the candidate has no
+    row."""
+    grade = grade_predictions(
+        m.evidence.judged,
+        item_id=item.id,
+        rc_id=rc_id,
+        target_items=getattr(item.work, "target_items", None) or (),
+        at_risk_items=getattr(item.work, "at_risk_items", None) or (),
+        complete=m.status == "completed",
+        noise_rate=noise_flip_rate(
+            getattr(ctx, "train_noise", []),
+            [t.eval_id for t in item.evaluation_target],
+        ),
+    )
+    if grade is None:
+        return None
+    ctx.log.event(
+        "prediction_grade",
+        item_id=item.id,
+        rc_id=rc_id,
+        flagged=grade.flagged,
+        grade=grade.model_dump(mode="json"),
+    )
+    ctx.graded_predictions.append(grade)
+    return grade
+
+
 async def _stopped_arm(
     ctx: Ctx,
     item: ExperimentItem,
     rc_id: str,
     exp_mem: str,
     m: Measured,
+    grade: PredictionGrade | None = None,
 ) -> ItemOutcome | None:
     """The outcome of an arm the engine did not complete, or None to go on
     to the analysis. A lever that never reached the call is a DEAD END (the
@@ -1739,6 +2652,19 @@ async def _stopped_arm(
     if m.status == "completed":
         return None
     summary = measurement_summary(m)
+    if grade is not None and m.status != "failed":
+        # No verdict will carry the grade of a stopped arm: its lines go on
+        # the record now, while it is RUNNING.
+        try:
+            await ctx.memory.record_prediction(exp_mem, grade.lines)
+        except Exception as exc:  # the grade is in the wave log either way
+            ctx.log.event(
+                "memory_write_failed",
+                write="prediction",
+                what="the graded prediction's lines",
+                exp_mem_id=exp_mem,
+                error=repr(exc),
+            )
     if m.status == "capped":
         # The spending cap (`kiln_harness_tuner.budget`): inconclusive — never a dead
         # end or a failure. The rows stay stored; a later arm on this rc
@@ -1751,6 +2677,7 @@ async def _stopped_arm(
         )
         out = _outcome(item, "capped", rc_id=rc_id, experiment_memory_id=exp_mem)
         out.measurement = summary
+        out.prediction = grade
         return out
     if m.status == "failed":
         error = m.error or ErrorInfo(
@@ -1783,6 +2710,7 @@ async def _stopped_arm(
             speed_verdict=m.stop_line,
         )
         out.measurement = summary
+        out.prediction = grade
         return out
     detail = m.overview_detail
     if m.stop_kind == "residual" and m.residual is not None:
@@ -1820,6 +2748,7 @@ async def _stopped_arm(
         speed_verdict=m.stop_line,
     )
     out.measurement = summary
+    out.prediction = grade
     if m.stop_kind == "residual":
         out.residual = m.residual
     return out

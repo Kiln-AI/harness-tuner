@@ -101,6 +101,83 @@ that name. When they fail on the missing skill or tool, say so in
 `next:` line can ask for the same lever built again with the names and the
 attachments in agreement.
 
+**Repeats.** `train_repeats` in your input is set when the planner had
+this run measure the arm's run config, its parent or the baseline again on
+the same evals (a `repeat` item). Each row is one run config measured a
+second time on items it already had stored rows for: `changed` of `items`
+changed, `worsened` and `improved` of those, and each measurement's score
+(`stored_score`, `repeat_score`: the pass rate, or the mean for a rating).
+It is evidence about noise, beside the
+table, never a row of it: `delta`, `p_value` and the CI still compare the
+first measurement of each side. Use it to grade caution. When the parent
+or the baseline changed on about as many items as the arm's net wins, the
+gain is within the noise: say so in `findings` with both numbers. When the
+arm's own repeat lost the gain (`repeat_score` back near the parent's), say
+that too. Two rows compare the same items only when their `items_key` is
+equal. Never write a repeat's numbers as the arm's result, and never pass
+or fail `successful` on a repeat alone. The fix check below uses the run's
+noise rate from `--noise-check`, or the default: a repeat never sets it.
+
+**The graded prediction and the fix check.** `prediction` in your input is
+set when code graded the arm on its train rows
+(`kiln_harness_tuner.predictions`). It is train data, like the bundle. It
+holds:
+
+- `items`: each item that the plan named, with its result. A `fix` item
+  (the plan's `target_items`) is `fixed` or `still_failing`. An `at_risk`
+  item (the plan's `at_risk_items`) is `held` or `broke`. `wrong_side`
+  means that the parent's result is not what the role needs: a `fix` item
+  that the parent does not fail, or an `at_risk` item that it does not
+  pass. `not_measured` means that the measurement has no row for the item.
+- `broke` of `passing_judged`: the items that the parent passes and that
+  now fail. `other_breaks`: those that the plan did not name, per eval.
+- `breaks_clear`: the breaks are clearly above the run's noise rate
+  (`noise_rate`), by a one-sided exact binomial test (`break_p`).
+- `lines`: the lines that code appends to the record after your
+  `memory_content`. Do not write them again.
+
+Read it as caution. It does not decide `successful`, and code changes no
+verdict for it. Use it in these ways:
+
+- Before you explain a loss on the passing items, read the traces of the
+  items in `other_breaks` and of the at-risk items that broke
+  (`get_train_results` with `item_ids`). They show where the change did
+  harm.
+- When `breaks_clear` is true and the target items pass, name the failure
+  pattern `playbooks/fix-breaks-passing-items.md` in `memory_content` and in
+  `findings`, with what the broken items share.
+- When the breaks are within noise, do not count a broken item as evidence
+  against the lever.
+- A flag alone is not a reason to veto. Weigh the breaks as you weigh a
+  row's `pass_to_fail` count.
+
+**The spread of labels, on a classifier task.** `bundle.label_spreads` is
+empty unless the task's output schema has a field with a closed set of
+values. Then it holds, for each label field, one row for the candidate
+(`role: candidate`) and one for its parent (`role: parent`). A row counts,
+on the train items, the labels that the run config gave (`predicted`)
+beside the labels that the items expect (`expected`), class by class.
+`top_label` is the class given most often. `collapse_fraction` is the net
+share of the items of the other classes that got it: 0 when it takes no
+items of other classes, 1 when every item got that class. `collapsed` is a
+data flag, like `significant`: the fraction is at or above `collapse_limit`,
+and its `p_value` is below .05. `predicted_outside` counts outputs with no
+value of the closed set. Read the two rows together with the score rows:
+
+- The parent's row is collapsed and the candidate's is not, and the score
+  moved: the change fixed the shape of the failure. Say so in `findings`.
+- The candidate's row is no longer collapsed and the score did not move:
+  the errors went to other classes. That is not a fix.
+- The candidate's row is collapsed and the parent's is not: the change
+  pushed the answers to one class. Name `top_label` in `findings`, also
+  when the targeted score rose, and read some traces of the items that
+  lost their class.
+
+The rows are facts about counts. They never set `successful` alone, and
+the two rows can cover different items (`n_items`). The playbook
+`references/playbooks/classifier-collapses-to-one-class.md` of the
+knowledge skill gives the causes to look for.
+
 **Spend: `bundle cost`, and nothing else.** `bundle.spend_total_usd` is the
 ONE spend figure an EXP record reports, and it is **always labeled `bundle
 cost`** — never "spend", "cost", "eval cost" or a bare dollar figure, so
@@ -121,7 +198,12 @@ evals. What it does not tell you — say the clause when it bites:
 Report the figure as given. Never patch it with a hand-computed estimate
 (same rule as never hand-recovering a hole).
 
-Read actual failing traces when the numbers need explaining:
+Start from the failure cards when the numbers need explaining:
+`get_failure_cards(eval_id=…, run_config_id=…)` gives one card for each
+train item the run config fails: the input, the output, what was expected
+and a matching success (`kiln-harness-tuner-gateway`, "Failure cards").
+Call it on the candidate, and on the parent when you compare the two. A
+card is short, so then read the actual failing traces:
 `get_train_results(eval_id=…, run_config_id=…)` — the gateway reads the
 eval's current (default) config, the one your bundle was measured with, and
 split train. Its rows carry `scores`, cost, latency, an `output_preview`
@@ -236,6 +318,24 @@ promotion pass together with the planner's `promotion_candidate` intent.
   floor — and turns a `true` that fails it into `false`, appending the
   reasons to `findings`. You can veto a passing rule; you cannot talk past
   a failing one. Say so in `findings` when you expect the rule to fire.
+- **No win and no loss on one or two items.** The floor counts the items
+  that DIFFER between the arm and its parent: `fail_to_pass +
+  pass_to_fail` on a binary row, the non-zero differences on a rating
+  (`n_differing`; `n_room` is the items the parent side has not at the
+  best value). A row on which fewer than 3 items differ shows no win
+  and no regression beyond doubt, whatever its p or its CI says: two items
+  can flip between two runs of the same config. When the primary target
+  rests on such rows, code makes the verdict **unverified**: `successful`
+  becomes false, the record ends `— UNVERIFIED` (not `— REFUTED`), and
+  code adds a `verdict: unverified: …` line with the counts. A primary
+  target with no gain and fewer than 3 items with room is unverified too:
+  it could not show a gain. The exception is the ceiling case above: an
+  arm that takes ALL the room of a row (fixes every item the parent fails,
+  breaks none) keeps its ticket to the val gate. In `findings`, say what
+  an unverified arm would need: a target eval with more items that fail,
+  or a change with a larger effect. Do not call it a dead end. Under speed
+  and cost, a quality refusal that rests on fewer than 3 differing items
+  over every row is unverified in the same way.
 - **A missed prediction is caution, never a verdict**. Every veto of a passing rule carries a `veto_reason`:
   `dominated_by_ingredient` (a merge scored below a strictly simpler config it
   contains), `measurement_holes`, `secondary_regression`, `other` — or
@@ -245,7 +345,9 @@ promotion pass together with the planner's `promotion_candidate` intent.
   row's **`headroom`** (the largest delta the score can still show: `1 −
   baseline pass rate` on a binary score), not against the item's prediction:
   a prediction above the headroom was impossible by construction and says
-  nothing about the arm.
+  nothing about the arm. The same holds for the item-level prediction: the
+  grade in `prediction` (a named item that did not do what the plan said,
+  a `fix check: FLAG`) is caution in `findings`, never a verdict by itself.
 - **Priority-weighted reasoning** across pairs: higher-priority evals
   dominate lower; magnitude matters, not just counts (2 targets up slightly
   while one collapses 95%→2% is probably a fail); cross-priority tradeoffs
@@ -330,7 +432,8 @@ promotion pass together with the planner's `promotion_candidate` intent.
   record's, and later planners/builders read the group off the post-verdict
   content; code re-appends it if you drop it, belt-and-braces — the
   same goes for the open record's `issue:` and `technique:` lines, which
-  the planner's `lever_attempts` count reads) /
+  the planner's `lever_attempts` count reads, and its `idea:` line, which
+  the three-failures rule counts) /
   the full per-pair numbers table incl.
   holes / `bundle cost: $<n>` (that label, that figure — see above) /
   interpretation + caution grade / `next:` line written for
@@ -378,12 +481,43 @@ promotion pass together with the planner's `promotion_candidate` intent.
   instructions, or contradicts the expected outputs of the same kind of
   input. A finding that lumps the classes together sends a planner
   to fix the config for an eval's fault.
+  **An environment failure that recurs is a defect outside the harness.**
+  When a tool fails in the same way on more than one item, or on the
+  baseline and on the candidate, no change to the run config can fix it.
+  Follow the playbook
+  `references/playbooks/a-defect-outside-the-harness.md` of the
+  `kiln-harness-tuner-knowledge` skill: it says how to tell such a defect
+  from a harness problem. Then record it with `record_external_defect`
+  (`kiln-harness-tuner-gateway`), with the train items whose traces show
+  it. Name the record's id in `findings` and on the `next:` line. Before
+  you judge, list the open records (`memory_list`, task scope,
+  `tags=["external_defect"]`; skip an overview that starts with
+  `RESOLVED:`), then read their content with `memory_get`: the listing has
+  no `blocked items` line. An item that an open record blocks, and that
+  still fails, is not evidence against the arm: say so as a caution.
   **A judge may read the config.** A judge that scores the full trace sees
   the tool results, and a skill the model loaded is one of them. When the
   arm changed only skill or tool-description wording and a judge-scored row
   moved, check whether the judge's input holds that text: the judge may be
   grading against the config's own wording, not the rubric. Say so as a
   caution.
+- **`failure_notes`**: one note for each failing item whose trace you
+  read on the candidate: `{eval_id, item_id, kind, lost_at, pattern}`. It
+  is the same reading as in `findings`, one item at a time, in a form that
+  code can store. `kind` is the failure class above, as `config`,
+  `eval_data`, `judge`, `environment` or `noise`. `lost_at` is the decision
+  point above, in one line: the message where the run went wrong, and what
+  came before it (before any tool call, with a call to a named tool, after
+  a named tool's result, at the final reply). `pattern` is the id of the
+  failure playbook that fits (`references/analyzer.md` of the knowledge
+  skill), or a few words when none fits. Code stores the notes, and the
+  gateway shows them to the next planner on its failure cards
+  (`get_failure_cards`), beside the input, the output and the expected
+  output. Write a note only for a trace that you read: a guess on a card
+  reads as a fact to the planner. Train items only. An empty list is
+  valid when the candidate fails nothing that you read. A note is about
+  the candidate's trace; for a trace of the parent or the baseline that
+  you read, set the note's `run_config_id` to that run config.
 - A measured negative is a normal, valuable verdict: return envelope
   `status: "ok"` with `successful: false`. Reserve `failed_expected` for
   "I could not produce a judgment at all", with the reason in `detail`.
@@ -402,7 +536,8 @@ promotion pass together with the planner's `promotion_candidate` intent.
 - Lifecycle writes are code's (your record is PATCHed from your return).
   Yours are **discovery writes only**: a new `issue` observed in traces
   (dedup at ingestion — list existing `issue` memories first), `lesson` /
-  `dead_end` at the moment of learning. All train-derived. Load the
+  `dead_end` at the moment of learning, and `record_external_defect` for a
+  defect outside the harness. All train-derived. Load the
   **`memory`** skill for conventions.
 - **If a discovery memory write fails, disclose it**: record the failure
   and the intended content in `findings` — the run record must carry the

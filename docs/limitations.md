@@ -70,6 +70,18 @@ dropped items. When code drops every item of a plan, the planner plans that
 wave once more. An issue that no eval measures is then left alone. The report's "Issues with no eval" section names it, so that
 you can create its eval in the Kiln app.
 
+**The loop does not fix a defect outside the harness, and does not check
+that one is gone.** When a tool returns wrong data, its data is stale, or a
+quota stops it, the planner or the analyzer records it, and the report's
+"Fix elsewhere" section names it. Code keeps the train items that cannot
+pass out of the targets of later experiments, in this run and in later
+runs, until you mark the record as resolved (`RESOLVED: ` at the start of
+its overview) or delete it. The tuner does not test that the tool works
+again. Those items stay in every measurement, so an eval with many of them
+shows less of an arm's effect, and an arm can stop early because of them.
+The record is one agent's reading of the traces, not a measurement: read
+the traces that it names before you act on it.
+
 **The loop never reads test.** That is deliberate — it is how the number you
 ship on stays one the loop did not optimize against — but it means the loop
 cannot tell you that number. You take it yourself, outside the loop.
@@ -122,6 +134,13 @@ and only when every copied row names the baseline's own scored task run;
 a legacy judge config and a code eval report no judge noise. The sample and
 the clone are taken on the run's first baseline and are not measured again
 after a promotion.
+
+**A repeat is one more sample, not a verdict.** A `repeat` item measures a
+run config a second time and counts the items that changed. Two runs show
+that the noise exists, not its exact size. No rule of the loop reads a
+repeat: a planner or an analyst reads it, and the comparisons and the val
+gate still use the first measurement. A repeat does not re-judge stored
+outputs alone, so it does not separate the judge's noise from the agent's.
 
 **Custom score types have no statistics operation, no normalization
 domain and no pass line.** The three sites raise in `analysis.py`
@@ -204,6 +223,15 @@ does not prove that the change follows the technique. Only a
 fix arm can be: a merge, an idea in no technique document, and a technique
 that says `It depends.` need a gain.
 
+**A real gain on one or two items is never promoted.** The loop makes no
+decision on fewer than 3 items that differ between the two sides
+(`thin_evidence.MIN_DIFFERING_ITEMS`). On an eval with few failing items,
+a real fix of two of them ends `— UNVERIFIED` on train, and "unverified at
+val" at the gate. The minimum is a fixed count, not a test that reads the
+eval's noise: on an eval with no noise at all, two items would be real
+evidence, and the loop still does not act on them. The arm that fixes every
+failing item of a train row is the one exception, on train only.
+
 **A small speed gain cannot be shown on 30 pairs.** The sign test needs 21
 or more of 30 pairs faster (exact two-sided sign test, p < 0.05). When the per-pair latency
 noise is large next to the gain, a real small speed-up often does not get
@@ -232,9 +260,25 @@ level changes the answer's length), so a real no-op whose answers happen to
 lengthen by a quarter passes. A model switch no drive records is
 unverified the same way.
 
+**The input transform lever is for single-turn tasks, and its check reads
+one message.** The lever changes the Jinja template that renders the task
+input into the first user message. On a multi-turn task the gateway
+refuses a new template and the loop ends an arm that changes one: the
+tuner has no evidence for a template that also renders each later user
+message. A screen and a code probe cannot change the template: only a
+build session can. The gateway renders a new template on every train
+input, with the engine of the installed `kiln-ai` library, and refuses one
+that fails. It reads train inputs only, so a field that only a val or test
+input lacks still fails that item, with no output. A library older than
+the template engine, or one that does not compile a template that the
+server compiled, renders nothing, and the answer says so. "Applied" means that the first user message differs
+from the parent's on at least one paired train item. It does not say that
+the template does what the hypothesis intends.
+
 **The integrity checks are heuristics.** Quoting is blocked only as a run
 of 8 identical words, or an eval's full name. The gate checks the run
-config's prompt; the build-time judge-copy check also reads
+config's prompt and its input transform; the build-time judge-copy check
+also reads
 the text of its skills and code tools, so a verbatim quote there ends the
 arm before measurement. A run of 7 words, or a quote with one word changed,
 passes both. Text the baseline already carries is exempt from both checks;
@@ -267,7 +311,8 @@ what keeps a run honest is that val and test stay out of reach, and they
 do. The cost is a higher pull toward memorising: a build can copy an
 expected value as well as an input. Three filters stand against it, in
 order: the exact-match pre-check (code, every train item, verbatim copies
-only), the generality review (a model, a sample of 12 items, paraphrase
+only; with it, the trace-copy pre-check, on the parent's train traces),
+the generality review (a model, a sample of 12 items, paraphrase
 too), and the val gate. A paraphrased copy of an item outside the review's
 sample passes the first two; the val gate is then what stops it gaining
 anything.
@@ -448,9 +493,11 @@ Nothing notices when the server moves past it.
   result, so a measured item is never re-measured to second-guess its score.
   Sampling noise is handled by the paired statistics *across* items. Errored
   items are different: they store no row, so the retry re-runs exactly them.
-  The one exception is opt-in and measures noise only: `--noise-check N`
-  re-drives and re-judges N train items per eval before wave 1, on a clone
-  and a copy, and no comparison ever reads those rows.
+  Two exceptions measure noise only, and no comparison ever reads their
+  rows: `--noise-check N` re-drives and re-judges N train items per eval
+  before wave 1, on a clone and a copy; and a `repeat` item, which the
+  planner plans, drives and judges a run config's train items again on a
+  clone.
 
 ## Costs
 

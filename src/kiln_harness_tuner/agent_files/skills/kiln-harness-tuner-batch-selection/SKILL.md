@@ -9,18 +9,23 @@ description: |
 You plan one wave of the Kiln Harness Tuner optimize loop. You are dispatched fresh each wave
 (memory-first: durable state lives in Kiln memories, not passed context). Your
 input model is `BatchPlanInput`: `guidance` (kickoff human guidance, verbatim),
+`owner_answers` and `open_owner_questions` (the questions to the owner and
+what the run holds for each — see Owner answers below),
 `baseline` (`{rc_id}` — the rc every experiment branches from),
 `should_wrap_up` (true on the last wave only: the run's time limit has
 passed, or the budget has room for one more wave only),
 `eval_sizes` (per active eval, the items your experiments can actually be
 measured on — see Eval economics), `train_detectability` and `train_noise`
-(per score, what the train rows can show — see Eval economics), and
+(per score, what the train rows can show — see Eval economics),
+`train_repeats` (this run's `repeat` items — see the item below), and
 `prior_rejected_summary` (the previous wave's `rejected_summary`, `null` on
 wave 1), and `gate_blocks` (this run's candidates the promotion
 gate blocked for copying eval text, each with its reasons — see Gate blocks
 below), `eval_building` (whether this run may build a new eval —
-experimental, off by default; see Hard rules) and `dropped_eval_items` (the
-items code dropped from earlier plans because eval building is off). You return a `BatchPlan` per
+experimental, off by default; see Hard rules), `dropped_eval_items` (the
+items code dropped from earlier plans because eval building is off) and
+`rejected_ideas` (each idea that failed on an issue, with its count, and
+the ideas that code dropped — see Step 1). You return a `BatchPlan` per
 the injected schema. You never execute
 experiments — the orchestrator dispatches builders/analyzers from your plan.
 
@@ -94,7 +99,7 @@ going looking.
   building is experimental and off by default. While it is off, plan no
   `eval_only` item and no fix with `needs_eval: true`: give each fix arm
   `needs_eval: false` and the `eval_id` of an eval that exists. Merge,
-  probe, measure and remeasure items are not affected.
+  probe, measure, remeasure and repeat items are not affected.
   Code drops an item that builds an eval before the wave runs. An issue
   that no eval measures is not a candidate while eval building is off: say
   so in `rejected_summary`, and the report tells the owner to create its
@@ -183,7 +188,8 @@ A screening round is a plan with `screen` set and no items. Code — no
 agent — makes each candidate's run config (a fork of the parent with
 `overrides`: `model_name`, `model_provider_name`, `thinking_level`,
 `temperature`, `top_p`, `structured_output_mode`), measures every candidate
-on the SAME items, gives each a verdict, logs one table and calls you again
+on the SAME items (an `input_transform` override is refused: a template
+is built and checked by an experiment item), gives each a verdict, logs one table and calls you again
 with `phase: "rescreen"` and every result so far in `screening_results`. At
 most 4 rounds per wave (`screen_rounds_left`); after that the plan must
 carry items.
@@ -375,21 +381,52 @@ any idea),
 `hypothesis`, `experiment` overviews (verdicts since the last promotion —
 merge-eligible wins live here, and their `— PROMOTED` / `— REJECTED AT VAL`
 suffixes decide how a win may be reused: see Merge timing), project-scope
-`constraint` (incl. `OPEN:` records) and `lesson`.
+`constraint` (incl. `OPEN:` records) and `lesson`. Your input's
+`external_defects` lists the open defect records: see "Defects outside the
+harness" below before you choose target items.
 
-**Read the failing traces, not only the prompt.** Call
-`get_train_results` on the baseline for each eval you plan against. The
-answer gives each train row's scores and a `trace_path`; the trace itself
+**Start from the failure cards. Never plan from a score alone.** Call
+`get_failure_cards` on the baseline for each eval you plan against
+(`kiln-harness-tuner-gateway`, "Failure cards"). A card gives, for one
+failing train item: the input, the output, what was expected, a matching
+success (an item of the same kind that the baseline passes), and, when a
+reader left a note, the step that lost the item (`lost_at`) and the kind
+of the failure (`failure_kind`, `failure_pattern`). The page's `kinds`
+counts the failing items by kind, with `unread` for the items that no one
+has read. Use the cards this way:
+
+- Group the failing items by what the cards show: the same expected
+  output, the same kind of failure, the same step.
+- Compare a failing item with its matching success. What the two inputs
+  share is not the cause. Look for what is different.
+- A card with `failure_kind` other than `config` does not get a fix arm
+  ("Only config failures become fix arms" below).
+- A note with a `read_on_run_config_id` that is not the baseline is about
+  the same item on another run config. Check it against the baseline's
+  trace before you plan on it.
+- Put the items that an arm is built to fix in its `target_items`.
+- A card's matching success passes on the baseline and is of the same
+  kind as the failing item. When the change could break it, name it in the
+  arm's `at_risk_items`.
+
+**Then read the failing traces, not only the prompt.** A card is short.
+For the items you plan an arm on, and for each group of `unread` items
+that you plan on, read the trace. Each card has a `trace_path`, and
+`get_train_results` on the baseline gives each train row's scores and a
+`trace_path`; the trace itself
 is a file in the run's trace folder (`kiln-harness-tuner-gateway`, "Traces are
 files"). `Grep` the run config's folder for `TOOL_ERROR`, a tool name or a
 phrase from the expected output, with line numbers, then `Read` the
 failing trace from a few lines above the hit. Name the decision point you
-saw in the trace in your hypothesis. For a speed or cost arm, read the run
+saw in the trace in your hypothesis. For each failing item whose trace you
+read, return a note in `failure_notes` (Returning the plan): the next
+planner then gets it on the card and does not read the trace again. For a speed or cost arm, read the run
 config's `_stats.md` first (turns, tool calls and tokens per item; the
 largest tool results), then the traces it points to.
 
 **The generality check on every arm.** Before the train
-measurement, a reviewer reads what a build added to its parent's prompt and to
+measurement, a reviewer reads what a build added to its parent's prompt, to
+its input transform and to
 the text of its attached skills, and names text that memorises the train set or
 games the measurement — a train item's entity, id or expected answer, a
 case-by-case rule, wording aimed at a grader. Naming a tool or a skill is fine.
@@ -401,7 +438,8 @@ general rule from the start: an arm whose idea only works by naming what the
 train items contain is not an arm.
 
 **The judge-copy check on every arm.** Right after the build,
-code searches the WHOLE text of the run config — its prompt, and every file
+code searches the WHOLE text of the run config — its prompt, its input
+transform, and every file
 of its skills and code tools — for a run of eight words from a judge
 prompt, an eval config, a spec or an eval description, and for an eval's
 full name. Text the baseline's prompt or the task's instructions already
@@ -412,6 +450,18 @@ findings; a second hit ends the arm `— DEAD END (judge copy: …)` before any
 train spend, and the record's `judge copy:` line quotes the finding. The
 promotion gate runs the same check again on the prompt and blocks a
 candidate that copies an eval, after its val pass.
+
+**The input transform lever is for single-turn tasks.** An arm with
+`technique: input_transform` changes the template that renders the task
+input into the first user message (the knowledge lever
+`levers/input_transform.md`). `get_task` gives the task's `turn_mode`. On
+a multi-turn task code ends such an arm `— DEAD END (input transform: …)`
+before its build, so do not plan one there. Code also checks that the
+lever was applied: an arm that names the lever and keeps its parent's
+transform, or whose first user message is its parent's on every train
+item, ends `— DEAD END (lever not applied: …)`. That dead end is about
+one build, not about the lever. A completed arm's record has one `input
+transform:` line with the change and the verdict.
 
 **Gate blocks: never build on a blocked prompt as it is.** A
 candidate the gate blocked for copying eval text is listed in your input's
@@ -507,6 +557,44 @@ of text on one issue, the next arm changes surface class** (a tool lever,
 or a structural skill change such as a router with `references/` files),
 or the issue is deferred with the reason.
 
+**Three failures drop an idea.** `rejected_ideas` is the lasting record of
+the ideas that failed, over every run on this task. Each entry has the
+issue (`issue_memory_id`), the `idea`, its `failures`, its `wins`, the
+failed arms (`arms`) and `dropped`. Code makes the list from the
+experiment records. Nothing in it comes from val.
+
+- **An idea** is the lever of the arm (its `technique`) plus each technique
+  document of the knowledge skill that its hypothesis names
+  (`techniques/<id>.md`): `prompt`, or `prompt + few-shot-examples`. Two
+  arms on one issue are the same idea when both parts are equal. An arm
+  that names no technique document is the plain use of its lever.
+- **A failure** is an arm that ended `— REFUTED` or `— NOT LANDED`: a
+  train measurement that says the arm did not fix its issue. A `— DEAD
+  END` does not count (most are a fault of the build, such as a
+  generality leak, or a lever that did not apply), and neither does an
+  infra failure, an abandoned arm or a capped arm. An arm that measures an existing run config again
+  (`existing_rc_id`) counts once with the arm that built it.
+- **`dropped: true`**: the idea failed three times on that issue and never
+  won on it. Code writes a `dead_end` record for it, with the tag
+  `dropped_idea` and the overview `DROPPED IDEA: <idea> on issue <id> —
+  failed <n> times (…)`. You read it with the dead ends. A later win of
+  the idea on that issue lifts the drop: the record stays, and
+  `rejected_ideas` then shows `dropped: false` with `wins` above 0, and
+  code stamps the record `— LIFTED <MM-DD>`. `rejected_ideas` is the
+  current state.
+
+Do not plan a dropped idea on its issue again. Change the lever, apply a
+technique that the failed arms did not apply (and name its file in the
+hypothesis), or defer the issue with the reason. Do not name a technique
+document only to change the key: the builder opens the file that you
+name, and builds what it says. An idea with two failures has one attempt
+left: read why the two arms failed before you spend it. Code does not
+remove an arm on a dropped idea from your plan. It logs the arm
+(`dropped_idea_planned`) in the run's log. When you have a
+reason that the record does not know (for example, the baseline changed
+the surface that the failed arms edited), plan the arm and give that
+reason in its `hypothesis` and in `rejected_summary`.
+
 Enumerate deliberately more candidates than will run (≥2× the plausible
 batch), including at least one non-obvious or untried technique class, and
 **always one wildcard**: the candidate with the largest
@@ -534,7 +622,7 @@ more, emit valid JSON, produce output) is a `check` probe that no agent
 runs; only "did the output change in the named way" needs the agent.
 
 - **Fix experiments** — issue × technique (`prompt | skill | tool_config |
-  new_tool | params | output_mode | …`), with `needs_eval: true` when the
+  new_tool | params | output_mode | input_transform | rag | …`), with `needs_eval: true` when the
   issue has no eval yet and `eval_building` is `true` (otherwise the issue is not a candidate —
   Hard rules; a `smell`, `baseline_audit` or `baseline_judge_copy` issue is
   planned with `needs_eval: false` and an active eval that the change
@@ -609,6 +697,43 @@ eval it binds to has been deleted or its Spec left the active set, so there
 is nothing to experiment against. Leave it alone; the content line says
 which cause.
 
+## The spread of labels
+
+On a classifier task, your input's `label_spreads` has one row for each
+label field of the task output. Code decides that from the output schema:
+a label field is a top-level field with a closed set of values (an enum, a
+boolean) whose expected value is in the train items' references. A row is
+about the **present** baseline, on the train items only:
+
+- `classes`: for each class, how many items expect it (`expected`) and how
+  many got it (`predicted`);
+- `top_label`: the class given most often, with `top_predicted_share` and
+  `top_expected_share`;
+- `collapse_fraction`: the net share of the items of the other classes
+  that got `top_label`. 0: it takes no items of other classes. 1: every
+  item got it;
+- `collapsed`: a data flag. The fraction is at or above `collapse_limit`,
+  and `p_value` is below .05. It is a fact about the counts, not a verdict;
+- `predicted_outside`: outputs with no value of the closed set. A large
+  count is a format failure, not a collapse.
+
+A collapsed row is one failure pattern over many items, so one arm on its
+cause can move many items. Open the playbook
+`references/playbooks/classifier-collapses-to-one-class.md` of the
+knowledge skill, and read some failing items of the classes that lose
+before you choose a step. A class that is common in the data is not a
+collapse: the row then has a fraction near 0. A row that is not collapsed
+still shows which class gets too many items and which gets too few.
+
+`label_spreads` is empty on a task that is not a classifier, and
+`label_spread_note` then says why (no output schema, no closed-set field).
+The note also names a closed-set field that code left out (the train
+references hold no expected value for it, or code cannot tell which key
+holds it), and a field that code paired with a reference key by its values,
+not by its name: check that pairing before you plan on its row. For a field
+left out, count by hand when the traces suggest a collapse: the outputs from
+`get_train_results`, the expected values from `get_train_expected`.
+
 ## Smells
 
 A smell is an issue in the design of the agent: true of it whether an eval
@@ -631,9 +756,12 @@ passes or fails. Two sources name the smells of the **present** baseline:
   an agent that reads the design of each baseline before you plan. Each
   carries the tags `smell`, `smell_<smell id>` and `audited_rc_<rc id>`: the
   ones whose `audited_rc_` tag names `baseline.rc_id` are about the present
-  baseline. An earlier baseline's smell issues stay open until a lifecycle
-  write closes them, so read the tag. The content gives the evidence, where
-  it was seen and how sure the reviewer is.
+  baseline. After each promotion, code closes an earlier baseline's smell
+  issue when the new baseline no longer shows the smell: its overview then
+  starts with `FIXED:`, and a line `- no longer shown on baseline <rc>`
+  says who decided (a detector, or the reviewer's second reading). An earlier issue that is still open was
+  not shown to be gone, so read the tag. The content gives the evidence,
+  where it was seen and how sure the reviewer is.
 
 For each one:
 
@@ -649,6 +777,71 @@ For each one:
 - A smell is evidence. The reference is a default, not a measured optimum,
   and the reviewer's confidence is not a measurement. An experiment
   decides.
+
+## Owner answers
+
+Before wave 1, the run asks the owner what only the owner can decide, such
+as which of two conflicting requirements wins. The design reviewer writes
+the questions. Code keeps each one in memory, as a task-scope `constraint`
+record with the tag `owner_question`, and gives you what it holds:
+
+- `owner_answers`: each answer, of this run or of an earlier run on the
+  task. `kind: "option"` is one of the reviewer's options, and `effect`
+  says what the tuner does under it. `kind: "other"` is the owner's own
+  words. **An answer is owner guidance, with the weight of `guidance`.** It
+  is the owner's policy for the agent. Plan the change that it asks for
+  (for a conflict: the technique Make conflicting texts agree,
+  `references/techniques/make-conflicting-texts-agree.md`, toward
+  the side that the owner chose), and never plan an arm against it. State
+  the requirement in the harness in your own words, with the owner's
+  answer as its source: it is not eval text.
+- `open_owner_questions`: each question with no answer, and `default`,
+  the option that the run takes. Plan under the default. Plan nothing that
+  settles the question another way, and do not choose a side because one
+  scores higher on train: an eval does not decide the owner's policy. Do
+  not repeat it in `open_questions`: code already holds it, and the report
+  lists it.
+
+Neither list is a memory record you write. Code writes them.
+
+## Defects outside the harness
+
+A defect outside the harness is a tool that returns wrong data, stale data,
+or a quota. No change to the run config can fix it, so no experiment is
+spent on it. The owner fixes it, and the report tells the owner where.
+
+Your input's `external_defects` lists every open defect record of the task,
+from this run and from earlier runs. Each gives the `source`, the `kind`,
+what the traces show (`seen`), the train items that show it (`item_ids`),
+and the `blocked_item_ids`: the items that cannot pass while the defect is
+there. `issue_ids` names the issues whose failing items it explains.
+`harness` says what a harness change can still do, when the reporter named
+something.
+
+- Plan no fix arm whose aim is the defect itself.
+- Keep each blocked item out of `target_items`. Code removes one that you
+  name. Code drops an arm whose targets are all blocked.
+- On an issue that a record with blocked items names, plan a fix arm
+  only with `target_items` that no record blocks. They are your evidence
+  that a part of the issue is a harness problem. Code drops an arm on such an issue that names no
+  target item.
+- A blocked item stays in every measurement, so it can be among the
+  failing items of an arm's first block. When the blocked items are a
+  large part of an eval's failing items, an arm on that eval can stop
+  NOT LANDED for that reason alone. Weigh that before you plan the arm,
+  and say it in `predicted_effect`. A blocked item in `residual_misses` is
+  not a target for a different build.
+- `defect_guard_lines` lists what code did to earlier plans of this run. A
+  dropped item never ran: do not count it as an attempt.
+- Say in `rejected_summary` which issues wait for the owner's fix.
+
+When you find such a defect yourself in the failing traces, follow the
+playbook `references/playbooks/a-defect-outside-the-harness.md`
+of the `kiln-harness-tuner-knowledge` skill. It says how to tell the
+defect from a harness problem, and what a harness change can still do. Its
+last step is `record_external_defect` (`kiln-harness-tuner-gateway`). The
+record is the report to the owner: do not repeat it in `open_questions`.
+You cannot change or close a defect record. The owner resolves it.
 
 ## Step 2 — Weigh value and cost (reasoning, one short paragraph each)
 
@@ -716,7 +909,10 @@ the one issue that matters can be worth an arm — but say you saw the fact in
 train items, how often the same config scores differently when re-driven,
 and when re-judged; `noise_adjusted_wins` is the bar with that noise
 counted. Where it is well above `floor`, a win on that score needs a larger
-effect than the floor suggests. Both inputs are train-only.
+effect than the floor suggests. `train_repeats` gives each `repeat` item of
+this run (below) as rows: the same run config measured again, and how many
+items changed. Both kinds of noise row are train-only. Neither changes the
+other: a repeat never changes `train_noise` or the stop rules' flip rate.
 
 **Cap the prediction at the headroom**. A binary
 score cannot gain more than the baseline's failures: read the baseline's
@@ -748,8 +944,8 @@ more headroom can be impossible by construction on a near-ceiling baseline.
   measure in parallel; a wave with fewer arms than slots leaves the rest
   idle for the whole wave, and a wave is the loop's slowest unit. When you plan
   fewer arms than slots, either add a cheap arm on a non-contending surface — a skill attach, an
-  `existing_rc_id` resubmission, a `measure_issue_baseline`, a `remeasure`
-  — or name in `rejected_summary` the contention that forbids it. Price it
+  `existing_rc_id` resubmission, a `measure_issue_baseline`, a `remeasure`,
+  a `repeat` that a decision needs — or name in `rejected_summary` the contention that forbids it. Price it
   with `lever_costs` (this run's measured build tokens and time per
   technique, empty on wave 1; tokens, because the agents run on the agent
   CLI's own account and are not in the budget). Before any is measured, use the ORDER, which
@@ -852,7 +1048,43 @@ Per experiment item:
   measurement to learn that it fixed nothing; the first chunk says so for a
   few drives. A `— NOT LANDED` record means the
   BUILD missed, not that the lever is disproven: plan a different build for
-  the same targets (say what changes) — never resubmit the same rc.
+  the same targets (say what changes) — never resubmit the same rc. Each
+  `— NOT LANDED` arm still counts as one failure of its idea for the
+  three-failures rule (Step 1): after two, make the third build differ in
+  more than its words.
+- **`at_risk_items`, and the grade of your prediction.** A fix arm is one
+  failure pattern on one surface: the `hypothesis` names the one cause that
+  the arm fixes, and `technique` names the one lever that it changes. An
+  arm for two causes cannot be graded: when it fails, you do not know which
+  half failed. The items make the prediction checkable. `target_items` are
+  the train items that the change should fix. `at_risk_items` are the train
+  items that the parent PASSES and that the change could break: the items
+  nearest to the new rule (the same tool, the same type of request, a
+  similar input with the opposite answer). Name them from the passing
+  traces that you read, and leave the list empty when you see no risk.
+  Train ids only, never val or test. `at_risk_items` change no queue and no
+  stop rule. An at-risk item is judged only when its eval is in the arm's
+  `evaluation_target`.
+  After the train measurement, code grades both lists on the judged rows.
+  It writes the result on the experiment record: `predicted fixes: …`,
+  `predicted risks: …`, `breaks not predicted: …` (the passing items that
+  broke and that you did not name) and `fix check: ok — …` or `fix check:
+  FLAG — …`. The fix check flags an arm when a target item still fails, or
+  when the passing items that broke are clearly above the run's noise rate.
+  It is the test of the discriminating block's guards, on every judged
+  pass. A flag is caution, not a verdict: it stops no arm, and it does not
+  change `successful`. Your input's `graded_predictions` lists this run's
+  graded arms, oldest first, with the item ids. Read it before you plan:
+  - `breaks not predicted` shows a risk that you did not see. Read those
+    traces (`get_train_results` with `item_ids` on that rc) before the next
+    arm on the same idea, and name those items in its `at_risk_items`.
+  - `fix check: FLAG` with `clearly above noise` is the failure of
+    `playbooks/fix-breaks-passing-items.md` in the knowledge skill. With
+    `within noise`, a broken item is not evidence against the lever.
+  - Targets that often end `still_failing`, `wrong_side` (the parent does
+    not fail the item) or `not_measured` (not a train item of a targeted
+    eval) show that your reading of the failures is off. Read more traces
+    before you name items again.
 - **The discriminating block — on by default.** When you name
   no `target_items`, the first chunk of a fix arm's queue is its
   discriminating block: from the parent's stored train rows on the arm's
@@ -921,14 +1153,26 @@ Per experiment item:
   refuted. Its judged rows are kept. To go on, plan the same rc again
   (`work.existing_rc_id`) with a larger `max_usd` and a reason that says
   what the capped rows showed; the stored rows are not paid again.
+- **An arm can end `— UNVERIFIED`**: it was measured and analyzed, and
+  fewer than 3 items differ between it and its parent on the primary
+  target (or fewer than 3 had room), so train shows no win and no loss.
+  Its `verdict: unverified: …` line gives the counts. It is not refuted
+  and not a dead end: the idea is untested at this size. Do not plan the
+  same change on the same items again. Plan it where more items can
+  change: a target eval with more failing items, or a change with a
+  larger predicted effect. An arm unverified on train is not a successful
+  verdict, so it is not a merge ingredient.
+  `references/playbooks/a-few-items-carry-the-signal.md` of the
+  `kiln-harness-tuner-knowledge` skill has the order.
 - **FixWork** carries `hypothesis` + `predicted_effect` (required discipline:
   a result you didn't predict is exploration, not an experiment).
   **`technique` is the lever's short name** (`prompt`, `skill`,
-  `tool_config`, `new_tool`, `params`, `output_mode`, or a name of a few
-  words): at most
+  `tool_config`, `new_tool`, `params`, `output_mode`, `input_transform`,
+  or a name of a few words): at most
   60 characters, one line. It is the id of a lever document of the
   `kiln-harness-tuner-knowledge` skill where one exists (`prompt`, `skill`,
-  `tool_config`, `new_tool`, `params`, `output_mode`, `model`), it is the
+  `tool_config`, `new_tool`, `params`, `output_mode`, `input_transform`,
+  `model`, `rag`), it is the
   key of
   `lever_attempts`, and the experiment record's label carries it. Put what
   the build does in the `hypothesis` (the record keeps its first 900
@@ -957,7 +1201,7 @@ Per experiment item:
   of one rejected rc is a concentration bet you have to argue for, not a
   default.)
 
-The two non-experiment item types are flatter — no build, no `evaluation_
+The non-experiment item types are flatter — no build, no `evaluation_
 target`, no promotion:
 
 - **`eval_only`** (`issue_memory_id`, `reason`) — commissions a **new** eval
@@ -987,7 +1231,37 @@ target`, no promotion:
   refused a candidate on coverage (`gate_candidate_ineligible` /
   `promotion_blocked` events). Never rebuild a duplicate rc just to re-run
   its evals — that forks provenance and doubles build cost. `split` is
-  pinned to train.
+  pinned to train. On a run config whose rows are complete it drives
+  nothing and returns the same rows: it is not a repeat.
+- **`repeat`** (`rc_id`, `eval_ids`, optional `max_items`, `reason`) —
+  measures an **existing** run config **again** on train items it already
+  has stored rows for, in pure code. Code makes a clone (`REPEAT …`), so
+  each item is driven and judged again, and compares each item with its
+  stored row. `max_items` takes the first N items by a hash of the item id,
+  so an arm and the baseline with the same stored items get the same
+  sample (rows with the same `items_key` compared the same items); without
+  it, every stored item. The result reaches your next planning call in
+  `train_repeats`: per score, `changed` of `items`, `worsened` and
+  `improved`, and each measurement's score (`stored_score`, `repeat_score`:
+  the pass rate, or the mean for a rating). It is evidence about noise, never an arm: no experiment
+  record, no promotion, and the comparisons still use the first
+  measurement. Plan it when a decision rests on a small train difference
+  (3 or more paired items differ: on fewer, a repeat cannot help) and a
+  wrong call is costly (step 3 of the knowledge skill's
+  `references/playbooks/dealing-with-a-noisy-eval.md`): the arm and the
+  baseline, same evals, same `max_items`. Its
+  cost is about one measurement of its items (drives plus judgments) and
+  no build. Code estimates it from the run config's stored rows before any
+  spend; an estimate above the hard maximum for one candidate
+  (`measurement_prices.hard_max_usd`, lower when arms measured in the same
+  wave hold much of the budget) ends it CAPPED with nothing spent, and its
+  line names the `max_items` that fits.
+  At most 4 repeats in a plan, one per (run config, eval). Not in a probe
+  phase. Code refuses a repeat of a run config with no stored train row
+  (plan a `remeasure`), outside the model policy or on a model in
+  `flagged_models`, or made by code (a `REPEAT …`/`NOISE …` clone or a
+  `PROBE …` fork): those are never a parent, an `existing_rc_id`, a probe's
+  `parent_rc_id` or a screening candidate's parent or `rc_id` either.
 - **`probe`** (`question`, `method`, optional `parent_rc_id`, `max_drives`
   ≤ 6 default 3, optional `for_idea`, `reason`, optional `check`)
   — one yes-or-no question about a MECHANISM. No judge, no eval
@@ -1011,7 +1285,9 @@ target`, no promotion:
     `{overrides: {structured_output_mode: json_mode}, count: reasoning_chars,
     compare_to_parent: true}`. `overrides` may not name a model, a
     provider, a thinking level, `temperature` or `top_p` — those are
-    candidate variants, screened in code (the schema refuses them here). A
+    candidate variants, screened in code (the schema refuses them here).
+    It may not name `input_transform` either: a template is authored
+    text, so it is an experiment item with `technique: input_transform`. A
     minute, and the cheapest thing in the kit.
   - **a DATA question: `check` with `source: "stored"`.** When
     the answer is already in the parent's stored train rows — "do the
@@ -1079,6 +1355,12 @@ The reason is one of:
   the next arm that builds on it. When a named eval is one the arm set out
   to move (its experiment record and your plan say which), the train gain
   reversed on new items: read it as "no gain".
+- `unverified at val: too few val items differ from the baseline, so val
+  shows no win and no loss.` — fewer than 3 val items changed on the
+  targets. Not a loss and not a win: the val split is too small for an
+  effect of this size. It stays an eligible ingredient. Merge it with
+  other wins on the same eval, so that more items change, or plan the
+  next arm on the idea with a larger effect.
 - `no gain at val: no targeted eval improved.` — the train win did not
   carry to new items. Treat it as a weak ingredient.
 - `a gain at val, not clear: a targeted eval improved, but not beyond
@@ -1167,6 +1449,17 @@ its cost. The run then goes straight to the report.
   stopped mattering. (A memory-write-failure disclosure — `memory` skill —
   is exempt: it rides outside this budget, once, summarized, and is never
   re-carried by later waves.)
+- **`failure_notes`** — optional. One note for each failing baseline item
+  whose trace you read this wave: `{eval_id, item_id, kind, lost_at,
+  pattern}`. A note is about the baseline's trace. `kind` is the failure class: `config`, `eval_data`, `judge`,
+  `environment` or `noise` (the analysis skill defines them). `lost_at` is
+  the step that lost the item, in one line: the message where the run went
+  wrong, and what came before it (before any tool call, with a call to a
+  named tool, after a named tool's result, at the final reply). `pattern`
+  is the id of the failure playbook that fits, or a few words. Train items
+  only. Code stores the notes, and the gateway shows them on the failure
+  cards of the next planner. Write a note only for a trace that you read:
+  a guess on a card reads as a fact to the next planner.
 - **`open_questions`** — human-gated unknowns you defaulted around:
   `{question, default_assumed, gates, reask_when}`. Check existing `OPEN:`
   constraint records first and never re-raise an answered one; when

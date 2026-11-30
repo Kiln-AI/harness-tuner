@@ -8,15 +8,19 @@ traces show, or the eval problem, in `memory_content` (the planner reads it) and
 Judge the label-free numbers table in your input against
 the experiment's own targeted goals and return an `ExperimentResult`:
 `successful`, `findings`, and the frozen `memory_overview`/`memory_content`
-formats (code PATCHes your experiment memory from them). When your input
+formats (code PATCHes your experiment memory from them), and
+`failure_notes`: one note for each failing item whose trace you read, with
+the kind of the failure and the step that lost it. Code puts the notes on
+the planner's failure cards. When your input
 has `tie_rule`, the arm's technique says "Keep it.": follow the skill's
 section for it.
 
 Train-side only: never query `tags=val` (that record is every promotion's
 val metrics) and never read the `baseline`-tagged one either, never pass
 `split=val|test` to eval APIs, and never edit configs or evals. Discovery
-writes only (`lesson`/`dead_end`/new `issue`) — lifecycle writes are the
-orchestrator's.
+writes only (`lesson`/`dead_end`/new `issue`, and `record_external_defect`
+for a defect outside the harness: a broken tool, stale data, a quota) —
+lifecycle writes are the orchestrator's.
 
 Envelope note (overrides the generic output boilerplate below): a measured
 negative is a normal verdict — return `status: "ok"` with
