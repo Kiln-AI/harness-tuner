@@ -71,6 +71,8 @@ from dataclasses import dataclass
 from statistics import median
 from typing import TYPE_CHECKING, Literal
 
+from kiln_harness_tuner.money import usd as usd_text
+
 if TYPE_CHECKING:
     from kiln_harness_tuner.orchestrator import Ctx
     from kiln_harness_tuner.schemas import MeasurementPrices
@@ -95,7 +97,7 @@ class Budget:
 
     @property
     def line(self) -> str:
-        head = f"budget ${self.usd:.2f} ({self.source}"
+        head = f"budget {usd_text(self.usd, 2)} ({self.source}"
         head += f": {self.reason})" if self.reason else ")"
         return head + (f" — {self.note}" if self.note else "")
 
@@ -167,7 +169,9 @@ def resolve_budget(
     if planner_usd is not None:
         usd = min(planner_usd, cap)
         note = (
-            f"clamped from ${planner_usd:.2f} to the hard maximum ${cap:.2f} ({left})"
+            f"clamped from {usd_text(planner_usd, 2)} to the hard maximum"
+            f" {usd_text(cap, 2)}"
+            f" ({left})"
             if usd < planner_usd
             else ""
         )

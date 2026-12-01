@@ -59,6 +59,7 @@ from statistics import median
 from typing import Any
 
 from kiln_harness_tuner.kiln import KilnAPIError, KilnError
+from kiln_harness_tuner.money import usd
 from kiln_harness_tuner.restrictions import CODE_TOOL_PREFIX as CODE_TOOL
 from kiln_harness_tuner.restrictions import ToolLock
 
@@ -747,7 +748,7 @@ def usage_line(infos: Sequence[SubAgentUsage], drives: int) -> str:
     read = [i for i in infos if i.unread < i.calls]
     if not read:
         return f"{head}: {state} (the sub-agent's calls have no usage record)"
-    own = f"the sub-agent's calls: median ${median(i.cost for i in read):.4f}"
+    own = f"the sub-agent's calls: median {usd(median(i.cost for i in read))}"
     timed = [i.latency_ms for i in read if i.latency_ms > 0]
     if timed:
         own += f" and {median(timed):.0f} ms"

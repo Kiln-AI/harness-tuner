@@ -1957,6 +1957,7 @@ src/kiln_harness_tuner/
   repeats.py        the `repeat` item: a run config measured again
   quarantine.py     the start-up split check: held-out ids, stored results
   latency.py        per-item latency, the paired comparison, the drive pass
+  money.py          how a small cost is written in a line
   model_policy.py   the (provider, model) policy and its checks
   restrictions.py   the restrictions the owner states at the start: their
                     rules for the model policy, and the tool lock

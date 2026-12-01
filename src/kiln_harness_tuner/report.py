@@ -27,6 +27,7 @@ from kiln_harness_tuner.memory_schema import (
     SMELL_TAG,
     defect_is_resolved,
 )
+from kiln_harness_tuner.money import usd
 from kiln_harness_tuner.predictions import break_text
 from kiln_harness_tuner.schemas import (
     PROVIDER_LANE,
@@ -1437,7 +1438,7 @@ def _cost_cells(c: object) -> str:
     if not isinstance(c, dict) or c.get("median_ratio") is None:
         return " — | — | — |"
     return (
-        f" ${c['baseline_median_ms']:.4f}→${c['candidate_median_ms']:.4f} |"
+        f" {usd(c['baseline_median_ms'])}→{usd(c['candidate_median_ms'])} |"
         f" {c['median_ratio']:.2f} | {'yes' if c.get('clearly_faster') else 'no'} |"
     )
 

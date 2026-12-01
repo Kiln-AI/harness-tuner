@@ -166,6 +166,21 @@ def test_the_line_names_both_arms_and_the_tail():
     assert "no latency" in latency_line("speed", None)
 
 
+def test_a_cost_line_shows_a_cost_below_a_hundredth_of_a_cent():
+    """A cheap model costs less than $0.0001 per request. With four fixed
+    decimals the line said `$0.0001→$0.0000`."""
+    base = _items([0.000098] * 10)
+    c = compare_latencies(
+        base,
+        {k: 0.0000275 for k in base},
+        method="paired_drive",
+        split="val",
+        metric="cost_usd",
+    )
+    line = latency_line("cost", c)
+    assert "median $0.000098→$0.000028 per request" in line
+
+
 class TestClearlySlowerThanTheParent:
     """The parent check of an arm forked from a non-baseline
     parent. It needs six pairs, significance, and a median above 1.5×."""

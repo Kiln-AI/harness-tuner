@@ -65,6 +65,7 @@ from pathlib import Path
 from statistics import median
 from typing import TYPE_CHECKING, Any, Literal
 
+from kiln_harness_tuner.money import usd
 from kiln_harness_tuner.schemas import LatencyComparison
 from kiln_harness_tuner.sub_agents import LATENCY_NOT_MEASURED
 
@@ -209,7 +210,7 @@ def _fmt_value(value: float | None, metric: str) -> str:
     if value is None:
         return "?"
     if metric == "cost_usd":
-        return f"${value:.4f}"
+        return usd(value)
     return f"{value / 1000:.1f} s"
 
 
@@ -514,8 +515,8 @@ def latency_line(label: str, c: LatencyComparison | None) -> str:
     )
     better, worse = BETTER_WORSE[c.metric]
     if c.metric == "cost_usd":
-        med = f"${c.baseline_median_ms:.4f}→${c.candidate_median_ms:.4f} per request"
-        p90 = f"${c.baseline_p90_ms:.4f}→${c.candidate_p90_ms:.4f}"
+        med = f"{usd(c.baseline_median_ms)}→{usd(c.candidate_median_ms)} per request"
+        p90 = f"{usd(c.baseline_p90_ms)}→{usd(c.candidate_p90_ms)}"
     else:
         med = f"{c.baseline_median_ms:.0f}→{c.candidate_median_ms:.0f} ms"
         p90 = f"{c.baseline_p90_ms:.0f}→{c.candidate_p90_ms:.0f} ms"
