@@ -473,6 +473,11 @@ tool, and use the subject task's own tools.
 - a document to index holds the whole input of an eval item of the task,
   or the check cannot read every document. The refusal names the
   documents, never the item.
+- `provenance.derived_from_ids` names an id that is not a RAG config of
+  the project (a run config id, for example), or `provenance.origin` is
+  not `agent` or `human`. Name the parent run config in the provenance of
+  the new run config, not here. With no `origin`, the gateway sends
+  `agent`.
 
 The index is paid work that `--budget-usd` does not count: Kiln reports no
 cost for an embedding call. `create_run_config` and `run_task` refuse a

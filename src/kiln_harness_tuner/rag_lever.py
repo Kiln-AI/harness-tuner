@@ -387,6 +387,51 @@ def in_use_pairs(
     return used
 
 
+# The origins that Kiln accepts in a provenance.
+PROVENANCE_ORIGINS = ("agent", "human")
+
+
+def rag_provenance(
+    provenance: Mapping[str, Any] | None, rag_config_ids: Iterable[str]
+) -> dict[str, Any] | None:
+    """The provenance to send with a new RAG config, checked before the
+    first write. Kiln checks it only when it creates the RAG config, after
+    the new parts exist, and it has no delete for a part.
+
+    - `origin` is required by Kiln. With none, it is `agent`: a loop
+      session made the config. Any other value than `agent` or `human` is
+      refused.
+    - `derived_from_ids` names RAG configs of the project only. A run
+      config id, or any other id, is refused.
+
+    Returns None when no provenance is given. Raises ValueError with the
+    rule."""
+    if provenance is None:
+        return None
+    out = dict(provenance)
+    origin = out.get("origin")
+    if origin is None:
+        out["origin"] = "agent"
+    elif origin not in PROVENANCE_ORIGINS:
+        raise ValueError(
+            f"provenance.origin is {origin!r}: it must be 'agent' or 'human'"
+            " (a loop session is 'agent'; leave it out to get 'agent')"
+        )
+    ids = out.get("derived_from_ids") or []
+    if not isinstance(ids, list):
+        raise ValueError("provenance.derived_from_ids must be a list of ids")
+    known = {str(i) for i in rag_config_ids}
+    unknown = [str(i) for i in ids if str(i) not in known]
+    if unknown:
+        raise ValueError(
+            "provenance.derived_from_ids names RAG configs of the project"
+            " only, the configs that this one varies. Not a RAG config:"
+            f" {', '.join(unknown[:FINDING_IDS])}. Name the parent run config"
+            " in the provenance of the new run config, not here"
+        )
+    return out
+
+
 def model_refusal(
     policy: ModelPolicy | None,
     in_use: Mapping[str, set[tuple[str, str]]],
