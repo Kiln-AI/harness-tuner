@@ -21,21 +21,30 @@ from kiln_harness_tuner.items import LOOP_DISPATCH_BACKOFFS, call_with_retries
 from kiln_harness_tuner.memory_schema import (
     BASELINE_AUDIT_TAG,
     BASELINE_JUDGE_COPY_TAG,
+    DEFECT_KINDS,
+    DEFECT_RESOLVED_PREFIX,
     ISSUE_TERMINAL_STATES,
     SMELL_TAG,
+    defect_is_resolved,
 )
+from kiln_harness_tuner.predictions import break_text
 from kiln_harness_tuner.schemas import (
     PROVIDER_LANE,
     SUBSCRIPTION_LANE,
     BaselineReview,
+    DefectGuardAction,
+    ExternalDefect,
     IssueWithoutEval,
     ItemOutcome,
     ItemStatus,
     LatencyComparison,
+    OwnerQuestionsStatus,
+    PredictionGrade,
     ReportInput,
     ReportPaths,
     RunStatus,
     ScreenResult,
+    SubAgentRecord,
     spend_lane_labels,
 )
 from kiln_harness_tuner.snapshots import snapshot_memory
@@ -358,6 +367,54 @@ def render_detectability_appendix(status: RunStatus) -> str:
     return "\n".join(lines) + "\n"
 
 
+REPEATS_APPENDIX_HEADING = "## Repeat measurements (code-computed)"
+
+
+def render_repeats_appendix(status: RunStatus) -> str:
+    """Every `repeat` item of the run: a run config measured again on train
+    items, against its own stored rows. Train rows only. Empty string when
+    the planner asked for none."""
+    if not status.repeats:
+        return ""
+    spent = sum(r.spend_usd for r in status.repeats)
+    lines = [
+        REPEATS_APPENDIX_HEADING,
+        "",
+        "Each row is one run config measured a second time on train items it"
+        " already had stored rows for, on a clone (`REPEAT …`), so that Kiln"
+        " drove and judged each item again. `changed` counts the items whose"
+        " outcome (pass/fail) or value (rating) differs between the stored"
+        " row and the repeat. It is evidence about noise: no comparison and"
+        " no promotion read these rows, and they change neither the noise"
+        f" check nor the stop rules. Spent ${spent:.2f} in all.",
+        "",
+        "| item | run config | clone | eval / score | items | changed"
+        " | worse / better | mean abs Δ | stored → repeat |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|",
+    ]
+    for result in status.repeats:
+        who = f"`{result.rc_id}`" + (" (baseline)" if result.is_baseline else "")
+        for r in result.rows:
+            mean = f"{r.mean_abs_change:.2f}" if r.mean_abs_change is not None else "—"
+            stored = "—" if r.stored_score is None else f"{r.stored_score:.2f}"
+            again = "—" if r.repeat_score is None else f"{r.repeat_score:.2f}"
+            lines.append(
+                f"| {r.item_id} | {who} | `{r.clone_rc_id}`"
+                f" | {r.eval_id}/{r.score_key} | {r.items}"
+                f" | {r.changed}/{r.items} ({_share(r.change_rate)})"
+                f" | {r.worsened} / {r.improved} | {mean} | {stored} → {again} |"
+            )
+    not_run = [r for r in status.repeats if r.skipped is not None]
+    if not_run:
+        lines += ["", "Did not run:", ""]
+        lines += [f"- {r.item_id} (`{r.rc_id}`): {r.skipped}" for r in not_run]
+    notes = [(r.item_id, n) for r in status.repeats if not r.skipped for n in r.notes]
+    if notes:
+        lines += ["", "Notes:", ""]
+        lines += [f"- {item_id}: {note}" for item_id, note in notes]
+    return "\n".join(lines) + "\n"
+
+
 MODEL_PREFLIGHT_APPENDIX_HEADING = "## Model preflight (code-computed)"
 
 
@@ -603,6 +660,70 @@ def render_stop_reasons_appendix(status: RunStatus) -> str:
     return "\n".join(lines) + "\n"
 
 
+PREDICTIONS_APPENDIX_HEADING = "## Graded predictions and the fix check (code-computed)"
+
+
+def _named_cell(grade: PredictionGrade, role: str) -> str:
+    """ "2 of 3 fixed, 1 not measured" for the plan's named items of one
+    role, or a dash when it named none."""
+    good, bad = ("fixed", "still_failing") if role == "fix" else ("held", "broke")
+    n_good, n_bad = grade.count(role, good), grade.count(role, bad)
+    other = grade.count(role, "wrong_side", "not_measured")
+    if not (n_good or n_bad or other):
+        return "—"
+    parts = []
+    if n_good or n_bad:
+        shown = n_good if role == "fix" else n_bad
+        word = "fixed" if role == "fix" else "broke"
+        parts.append(f"{shown} of {n_good + n_bad} {word}")
+    if other:
+        parts.append(f"{other} with no result")
+    return ", ".join(parts)
+
+
+def render_predictions_appendix(status: RunStatus) -> str:
+    """One row per arm that code graded: what the items the plan named did
+    on train, the passing items that broke, and the fix check. Empty string
+    when no arm was graded."""
+    rows = [
+        (wave.wave, item, item.outcome.prediction)
+        for wave in status.waves
+        for item in wave.items
+        if item.outcome is not None and item.outcome.prediction is not None
+    ]
+    if not rows:
+        return ""
+    lines = [
+        PREDICTIONS_APPENDIX_HEADING,
+        "",
+        "A plan can name the train items a change should fix (target items)"
+        " and the train items it could break (at-risk items). After the train"
+        " measurement, code grades them on the judged rows. The fix check"
+        " reads the same rows: each target item passes, and the passing items"
+        " that broke are not clearly above the noise rate. A flag is caution"
+        " for the analysis and for the next plan. It is not a verdict. All"
+        " counts are train counts.",
+        "",
+        "| wave | item | rc | target items | at-risk items | passing items"
+        " broke | not predicted | fix check |",
+        "|---:|---|---|---|---|---|---:|---|",
+    ]
+    for wave, item, grade in rows:
+        check = "FLAG" if grade.flagged else "ok"
+        if not grade.complete:
+            check += " (arm stopped early)"
+        lines.append(
+            f"| {wave} | `{_md(item.item_id)}` {item.kind}"
+            f" | `{_md(grade.rc_id)}`"
+            f" | {_named_cell(grade, 'fix')}"
+            f" | {_named_cell(grade, 'at_risk')}"
+            f" | {_md(break_text(grade))}"
+            f" | {sum(len(v) for v in grade.other_breaks.values())}"
+            f" | {check} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
 TRADEOFF_APPENDIX_HEADING = "## Screened candidates: trade-offs (code-computed)"
 
 
@@ -746,6 +867,59 @@ def render_tradeoff_appendix(status: RunStatus) -> str:
     return "\n".join(lines) + "\n"
 
 
+RAG_APPENDIX_HEADING = "## RAG configs (code-computed)"
+
+
+def render_rag_appendix(status: RunStatus) -> str:
+    """The `## RAG configs` section: each RAG config this run created, with
+    its search tool, its parts, the run configs of the task that attach it,
+    and its state against the final baseline. Empty string when the run
+    created none."""
+    if not status.rag_configs:
+        return ""
+    final = status.baseline_history[-1] if status.baseline_history else None
+    lines = [
+        RAG_APPENDIX_HEADING,
+        "",
+        "The RAG configs that this run created. A run config attaches one as"
+        " the search tool `kiln_tool::rag::<id>`. The run archives a RAG"
+        " config that no run config attaches. It deletes nothing: a config"
+        " that is not in the final baseline stays in the project, with its"
+        " index, for you to keep or archive in the Kiln app.",
+        "",
+        "| tool id | config | attached by | state |",
+        "|---|---|---|---|",
+    ]
+    for record in status.rag_configs:
+        if final is not None and final in record.attached_by:
+            state = f"in the final baseline `{_md(final)}`"
+        elif record.archived:
+            state = "archived: no run config attaches it"
+        elif record.attached_by:
+            state = "not in the final baseline"
+        else:
+            state = "not attached"
+        attached = ", ".join(f"`{_md(rc)}`" for rc in record.attached_by) or "—"
+        lines.append(
+            f"| `{_md(record.tool_id)}` | {_md(record.summary or record.name or '—')}"
+            f" | {attached} | {state} |"
+        )
+    lines += [
+        "",
+        "The spend above leaves out what a RAG config costs. Kiln reports no"
+        " cost for an embedding call or a reranker call. So the index of each"
+        " config, and the query embedding and the reranker call of each"
+        " search, are in no cost figure of this report. The latency of a run"
+        " is the time of its model calls: it leaves out the time of a search."
+        " So under the speed or the cost objective, the cost and the latency of"
+        " an arm that adds or replaces a RAG tool are not measured: the arm"
+        " ends before its measurement, and it cannot win. An arm that keeps"
+        " its parent's RAG tools is measured, because the searches are left"
+        " out of both arms.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 MISSING_EVALS_APPENDIX_HEADING = "## Issues with no eval (code-computed)"
 KILN_EVALS_DOCS_URL = "https://docs.kiln.tech/docs/evaluations"
 # A bound on the report-time issue read on either path: a Kiln server that
@@ -840,7 +1014,218 @@ def render_missing_evals_appendix(status: RunStatus) -> str:
     return "\n".join(lines) + "\n"
 
 
+FIX_ELSEWHERE_APPENDIX_HEADING = (
+    "## Fix elsewhere: defects outside the harness (code-computed)"
+)
+# The roles that can record a defect (`gateway.ops.ROLE_OPS`), as the report
+# names them. Another role's name is shown as it is.
+_DEFECT_ROLES = {
+    "batch_plan": "the planner",
+    "analyze_experiment_results": "the analyzer",
+}
+
+
+async def read_external_defects(
+    ctx: Ctx, *, retries: bool | None = None
+) -> list[ExternalDefect] | None:
+    """The open defect records, read from memory when the report is
+    written, so the records of earlier runs are in the report too. None
+    when the read fails; the section then uses what the run recorded."""
+    try:
+        return await asyncio.wait_for(
+            ctx.memory.open_external_defects(retries=retries), ISSUE_READ_TIMEOUT_SECS
+        )
+    except Exception as exc:  # the report must ship without it
+        logger.warning("report: the defect record read failed: %r", exc)
+        return None
+
+
+def _code_ids(ids: list[str]) -> str:
+    return ", ".join(f"`{_md(i)}`" for i in ids)
+
+
+def _guard_phrase(action: DefectGuardAction) -> str:
+    where = f"`{_md(action.item_id)}` (wave {action.wave})"
+    if action.action == "dropped":
+        return f"code dropped the fix arm {where}"
+    return f"code removed {_code_ids(action.item_ids)} from the targets of {where}"
+
+
+def _defect_lines(
+    defect: ExternalDefect, actions: list[DefectGuardAction]
+) -> list[str]:
+    if not defect.source:
+        # The record has the tag and not the lines that code writes.
+        return [
+            f"### {_md(defect.overview)}",
+            "",
+            f"- **Memory record:** `{_md(defect.memory_id)}`. Code could not read"
+            " its fields, so it blocks no train item.",
+        ]
+    kind = DEFECT_KINDS.get(defect.kind, defect.kind)
+    lines = [
+        f"### `{_md(defect.source)}`: {_md(kind)}",
+        "",
+        f"- **What was seen:** {_md(defect.seen)}",
+        f"- **How it was checked:** {_md(defect.checked)}",
+    ]
+    shown = f"- **Train items that show it:** {_code_ids(defect.item_ids)}"
+    if defect.eval_ids:
+        shown += f" (evals {_code_ids(defect.eval_ids)})"
+    lines.append(shown)
+    if defect.blocked_item_ids:
+        lines.append(
+            "- **Train items that cannot pass until it is fixed:**"
+            f" {_code_ids(defect.blocked_item_ids)}"
+        )
+    else:
+        lines.append(
+            "- **Train items that cannot pass until it is fixed:** none named."
+            " A harness change can still make each item pass."
+        )
+    if defect.rc_ids:
+        lines.append(f"- **Run configs that show it:** {_code_ids(defect.rc_ids)}")
+    if defect.issue_ids:
+        lines.append(f"- **Issues that it explains:** {_code_ids(defect.issue_ids)}")
+    if defect.harness:
+        lines.append(f"- **What a harness change can still do:** {_md(defect.harness)}")
+    lines += [f"- **Seen again:** {_md(note)}" for note in defect.later_reports]
+    role = _DEFECT_ROLES.get(defect.recorded_by) or (
+        f"`{_md(defect.recorded_by)}`" if defect.recorded_by else "an agent"
+    )
+    lines.append(
+        f"- **Recorded:** by {role}, run `{_md(defect.run_id)}`, {_md(defect.date)}."
+        f" Memory record `{_md(defect.memory_id)}`."
+    )
+    mine = [a for a in actions if defect.memory_id in a.defect_ids]
+    if mine:
+        lines.append(
+            "- **In this run:** " + "; ".join(_guard_phrase(a) for a in mine) + "."
+        )
+    return lines
+
+
+def render_fix_elsewhere_appendix(status: RunStatus) -> str:
+    """The `## Fix elsewhere … (code-computed)` section: each open defect
+    outside the harness (a broken tool, stale data, a quota), with its
+    evidence, for the owner to fix outside the tuner. The rows are the report-time read
+    (`external_defects`). Without that read, the rows are the overviews of
+    the records that agents wrote in this run (`recorded_defects`). Empty
+    string when there is none."""
+    if status.external_defects is None:
+        written = {
+            memory_id: overview
+            for memory_id, overview in status.recorded_defects.items()
+            if not defect_is_resolved(overview)
+        }
+        if not written:
+            return ""
+        lines = [
+            FIX_ELSEWHERE_APPENDIX_HEADING,
+            "",
+            "The agents recorded these defects in this run. No change to the"
+            " harness can fix them: fix each one outside the tuner. The read of"
+            " the records failed, so only their one-line summaries are here."
+            " Each memory record holds the train items and what was seen.",
+            "",
+        ]
+        lines += [
+            f"- `{_md(memory_id)}`: {_md(overview)}"
+            for memory_id, overview in written.items()
+        ]
+        return "\n".join(lines) + "\n"
+    if not status.external_defects:
+        return ""
+    lines = [
+        FIX_ELSEWHERE_APPENDIX_HEADING,
+        "",
+        "The agents found these defects in a tool or a data source of the task."
+        " No change to the harness (the prompt, the model, the tools, the skills"
+        " or the settings) can fix them, so the tuner spends no experiment on"
+        " them. Fix each one outside the tuner. The train items and the run"
+        " configs name the traces that show it: a trace is a file in the folder"
+        " of the run that recorded the defect,"
+        " `runs/<run id>/scratch/traces/<run config>/<eval>/<train item>.md`.",
+    ]
+    for defect in status.external_defects:
+        lines += ["", *_defect_lines(defect, status.defect_guard_actions)]
+    lines += [
+        "",
+        "After you fix a defect, put"
+        f" `{DEFECT_RESOLVED_PREFIX.strip()}` at the start of the overview of its"
+        " memory record, or delete the record. The tuner then plans on its"
+        " train items again. Until then, each run keeps the items that cannot"
+        " pass out of the targets of its experiments. The items stay in every"
+        " measurement.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 SMELLS_APPENDIX_HEADING = "## Design review"
+SUB_AGENTS_APPENDIX_HEADING = "## Sub-agents (code-computed)"
+
+
+def render_sub_agents_appendix(status: RunStatus) -> str:
+    """The `## Sub-agents (code-computed)` section: each sub-agent this run
+    created, with its tool, its task, the run config that the tool pins, its model, the
+    run configs of the subject task that attach it, and its state against
+    the final baseline. Empty string when the run created none."""
+    if not status.sub_agents:
+        return ""
+    final = status.baseline_history[-1] if status.baseline_history else None
+
+    def state(record: SubAgentRecord) -> str:
+        if record.tool_id is None:
+            return "not complete: the create stopped before the tool existed"
+        if final is not None and final in record.attached_by:
+            return f"in the final baseline `{_md(final)}`"
+        if record.archived:
+            return "archived: no run config attaches it"
+        if record.attached_by:
+            return "not in the final baseline"
+        return "not attached"
+
+    def code(value: str | None) -> str:
+        return f"`{_md(value)}`" if value else "—"
+
+    lines = [
+        SUB_AGENTS_APPENDIX_HEADING,
+        "",
+        "The sub-agents that this run created. Code renders this section. A"
+        " sub-agent is a Kiln task in the same project, which the subject"
+        " task calls through a `kiln_task::` tool. The tool pins one run"
+        " config of that task. The run archives a tool that no run config"
+        " attaches, and it deletes no task: a sub-agent that is not in the"
+        " final baseline stays in the project, for you to keep or remove in"
+        " the Kiln app.",
+        "",
+        "| tool | tool id | task | run config | model | attached by | state |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for record in status.sub_agents:
+        model = (
+            f"{record.model_provider_name}/{record.model_name}"
+            if record.model_provider_name and record.model_name
+            else None
+        )
+        attached = ", ".join(code(rc) for rc in record.attached_by) or "—"
+        lines.append(
+            f"| {_md(record.tool_name or '—')} | {code(record.tool_id)}"
+            f" | {code(record.task_id)} | {code(record.run_config_id)}"
+            f" | {_md(model or '—')} | {attached} | {state(record)} |"
+        )
+    lines += [
+        "",
+        "The latency of a run never includes the time of a sub-agent. So the"
+        " loop does not measure the latency of a run config whose drives call"
+        " a sub-agent, and such a run config cannot win on speed. Its cost is"
+        " measured only when Kiln writes the sub-agent's usage in the run that"
+        " calls it. With a Kiln that does not, its cost is not measured"
+        " either: it cannot win on cost, and the spend above leaves the"
+        " sub-agents' calls out. Each experiment's record says which of the"
+        " two was measured.",
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def _number(value: float | None) -> str:
@@ -869,16 +1254,21 @@ def render_smells_appendix(status: RunStatus) -> str:
     """The `## Design review` section: for each baseline of the run, the
     status of its design review, the facts that the detectors in code found
     (with the reviewer's reading of each), and the reviewer's findings, each
-    of which code wrote as a smell issue. A smell names a document of the
-    knowledge skill, which gives the remedies. Empty string when there is
-    nothing to show and every review was done."""
+    of which code wrote as a smell issue. Then the smell issues of earlier
+    baselines that code closed, because this baseline no longer shows the
+    smell. A smell names a document of the knowledge skill, which gives the
+    remedies. Empty string when there is nothing to show and every review
+    was done."""
     reviews = {review.rc_id: review for review in status.baseline_reviews}
 
     def worth_showing(rc_id: str) -> bool:
         review = reviews.get(rc_id)
         return bool(status.detections_by_rc.get(rc_id)) or (
             review is not None
-            and (review.status != "done" or bool(review.findings or review.notes))
+            and (
+                review.status != "done"
+                or bool(review.findings or review.notes or review.closed_issues)
+            )
         )
 
     shown = [
@@ -898,7 +1288,9 @@ def render_smells_appendix(status: RunStatus) -> str:
         " findings, in the reviewer's words, which code wrote as smell issues."
         " Each smell is a document of the knowledge skill, which says how to"
         " confirm it and gives the remedies. A smell is evidence, not a"
-        " verdict.",
+        " verdict. A third table, when there is one, lists the smell issues of"
+        " earlier baselines that code closed, because this baseline no longer"
+        " shows the smell.",
     ]
     for rc_id in shown:
         review = reviews.get(rc_id)
@@ -941,6 +1333,103 @@ def render_smells_appendix(status: RunStatus) -> str:
                 )
         if review is not None and review.notes.strip():
             lines += ["", f"Reviewer's notes: {_md(review.notes)}"]
+        if review is not None and review.closed_issues:
+            notes = {c.issue_id: c.note for c in review.issue_checks if c.note}
+            lines += [
+                "",
+                "Smell issues of earlier baselines that this baseline no longer"
+                " shows. Code closed each one.",
+                "",
+                "| issue | smell | found in | decided by | basis | reviewer's note |",
+                "|---|---|---|---|---|---|",
+            ]
+            for closure in review.closed_issues:
+                lines.append(
+                    f"| `{_md(closure.issue_id)}` | {_md(closure.smell)}"
+                    f" | `{_md(closure.found_in_rc)}` | {closure.closed_by}"
+                    f" | {_md(closure.basis)}"
+                    f" | {_md(notes.get(closure.issue_id, '')) or '—'} |"
+                )
+    return "\n".join(lines) + "\n"
+
+
+OWNER_QUESTIONS_HEADING = "## Questions for the owner (code-computed)"
+# How the owner answers a question that a run could not ask.
+OWNER_QUESTIONS_HOW = (
+    "To answer a question with no answer: start the next run in a terminal,"
+    " without `--no-interaction`. It asks before wave 1. Or edit the memory"
+    " record in Kiln: remove `OPEN: ` from its overview, and add the line"
+    " `answer: <your answer>` to its content."
+)
+
+
+def owner_questions_counts(status: OwnerQuestionsStatus) -> str:
+    """How many questions, and how many of each state, in one sentence."""
+    decisions = status.decisions
+    now = sum(1 for d in decisions if d.this_run)
+    earlier = sum(1 for d in decisions if d.status == "answered" and not d.this_run)
+    opened = sum(1 for d in decisions if d.status == "open")
+    parts = []
+    if now:
+        parts.append(f"{now} answered in this run")
+    if earlier:
+        parts.append(f"{earlier} answered in an earlier run")
+    if opened:
+        why = f" ({_md(status.reason).rstrip('.')})" if status.reason else ""
+        parts.append(f"{opened} with no answer{why}")
+    return f"{len(decisions)} question(s): " + ", ".join(parts) + "."
+
+
+def render_owner_questions_appendix(status: RunStatus) -> str:
+    """The `## Questions for the owner (code-computed)` section: each owner
+    question of the task, with its options, and the owner's answer or the
+    default that the run took. Empty string when the run had no owner
+    question."""
+    owner = status.owner_questions
+    if owner is None or not owner.decisions:
+        return ""
+    lines = [
+        OWNER_QUESTIONS_HEADING,
+        "",
+        "What only the owner of the agent can decide. Code renders this"
+        " section. The design review wrote each question from the design of"
+        " the agent, and code keeps each one in memory, so the next run on"
+        " this task reads the answers. An answer is the owner's policy: each"
+        " planner of the run got it next to the guidance. For a question with"
+        " no answer, the run took the default, and the planner was told to"
+        " plan nothing that settles the question another way.",
+        "",
+        owner_questions_counts(owner),
+    ]
+    for number, decision in enumerate(owner.decisions, start=1):
+        question = decision.question
+        lines += ["", f"### {number}. {_md(question.question)}", ""]
+        if question.why:
+            lines.append(f"- Why: {_md(question.why)}")
+        if question.smell:
+            lines.append(f"- Smell: `{_md(question.smell)}`")
+        lines.append("- Options:")
+        for index, option in enumerate(question.options):
+            effect = f": {_md(option.effect)}" if option.effect else ""
+            default = " (the default)" if index == question.default else ""
+            lines.append(f"  - {_md(option.label)}{effect}{default}")
+        lines.append("  - Other: an answer in the owner's own words")
+        if decision.status == "answered":
+            when = "in this run" if decision.this_run else "in an earlier run"
+            on = f", {_md(decision.answered_on)}" if decision.answered_on else ""
+            own = " (the owner's own words)" if decision.answer_kind == "other" else ""
+            lines.append(
+                f"- Answer: **{_md(decision.answer)}**{own}, from the owner {when}{on}."
+            )
+        else:
+            default = question.options[question.default]
+            lines.append(
+                f"- No answer. The run took the default: **{_md(default.label)}**."
+            )
+        if decision.memory_id:
+            lines.append(f"- Memory record: `{_md(decision.memory_id)}`")
+    if any(d.status == "open" for d in owner.decisions):
+        lines += ["", OWNER_QUESTIONS_HOW]
     return "\n".join(lines) + "\n"
 
 
@@ -1072,16 +1561,105 @@ def render_fallback_report(status: RunStatus) -> str:
                 lines.append(
                     "  - reference check: " + "; ".join(item.outcome.reference_findings)
                 )
+            if item.outcome is not None and item.outcome.prediction is not None:
+                # The plan's named items graded on train, and the fix check
+                # (`kiln_harness_tuner.predictions`).
+                lines += [f"  - {line}" for line in item.outcome.prediction.lines]
         if wave.promotion is not None:
             winner = wave.promotion.winner_rc_id
+            # A promotion on a tie is marked: no eval gain stands behind it.
+            grounds = (
+                " (on design grounds: a tie on val, technique"
+                f" `{wave.promotion.technique_id}`)"
+                if winner and wave.promotion.grounds == "design"
+                else ""
+            )
             lines.append(
-                f"- promotion: {winner or 'no winner'} — {wave.promotion.rationale}"
+                f"- promotion{grounds}: {winner or 'no winner'}"
+                f" — {wave.promotion.rationale}"
             )
         if wave.promotion_skipped:  # Hard-fail noted in the report
             lines.append(f"- promotion skipped: {wave.promotion_skipped}")
+        if wave.pooled:
+            lines.append(
+                "- not judged, val evidence incomplete (stays pooled): "
+                + ", ".join(wave.pooled)
+            )
+        if wave.baseline_val_holes:
+            lines.append(
+                "- baseline val evidence incomplete at repeated gates: "
+                f"{wave.baseline_val_holes} (its holes now count against "
+                "the candidates)"
+            )
+        if wave.rejected_incomplete:
+            lines.append(
+                "- rejected, val evidence incomplete at repeated gates: "
+                + ", ".join(wave.rejected_incomplete)
+            )
         if wave.tripwire:
             lines.append(f"- tripwire: {wave.tripwire}")
     return "\n".join(lines) + "\n"
+
+
+LABEL_SPREAD_APPENDIX_HEADING = "## Label spread (code-computed)"
+
+
+def render_label_spread_appendix(status: RunStatus) -> str:
+    """The `## Label spread (code-computed)` section, for a classifier
+    task: for each baseline of the run, and for each candidate with a
+    collapsed row, the count of each class that the run config gave on the
+    train items beside the count that the items expect
+    (`kiln_harness_tuner.label_spread`).
+    Train only. Empty string when the check read no run config."""
+    shown = {
+        rc_id: rows
+        for rc_id, rows in status.label_spreads_by_rc.items()
+        if any(row.role == "baseline" or row.collapsed for row in rows)
+    }
+    if not shown:
+        return ""
+    lines = [
+        LABEL_SPREAD_APPENDIX_HEADING,
+        "",
+        "For a classifier task: the labels that a run config gave on the"
+        " train items, beside the labels that the same items expect. Code"
+        " renders this section, from train items only. It shows each baseline"
+        " of the run, and each candidate with a collapsed row. A row is"
+        " `collapsed` when, net, at least the limit share of the items that"
+        " expect another class got the class given most often, and the"
+        " difference is past chance (p below 0.05). A collapsed row is a fact"
+        " about the counts, not a verdict.",
+    ]
+    for rc_id, rows in shown.items():
+        for row in rows:
+            fraction = (
+                "n/a"
+                if row.collapse_fraction is None
+                else f"{row.collapse_fraction * 100:.0f}%"
+            )
+            p_value = "n/a" if row.p_value is None else f"{row.p_value:.3g}"
+            lines += [
+                "",
+                f"{row.role.capitalize()} `{_md(rc_id)}`, field"
+                f" `{_md(row.output_field)}`, {row.n_items} train item(s):"
+                f" **{'collapsed' if row.collapsed else 'not collapsed'}** onto"
+                f" `{_md(row.top_label)}` (collapse fraction {fraction}, limit"
+                f" {row.collapse_limit * 100:.0f}%, p {p_value}).",
+                "",
+                "| class | expected | given |",
+                "|---|---:|---:|",
+            ]
+            lines += [
+                f"| {_md(c.label)} | {c.expected} | {c.predicted} |"
+                for c in row.classes
+            ]
+            if row.more_classes:
+                lines.append(f"| ({row.more_classes} more) | | |")
+            if row.predicted_outside:
+                lines.append(
+                    f"| (no value of the closed set) | 0 | {row.predicted_outside} |"
+                )
+    return "\n".join(lines)
 
 
 class ReportWriter:
@@ -1105,21 +1683,42 @@ class ReportWriter:
         detect = render_detectability_appendix(status)
         if detect:
             markdown = markdown.rstrip("\n") + "\n\n" + detect
+        repeats = render_repeats_appendix(status)
+        if repeats:
+            markdown = markdown.rstrip("\n") + "\n\n" + repeats
         preflight = render_model_preflight_appendix(status)
         if preflight:
             markdown = markdown.rstrip("\n") + "\n\n" + preflight
         stops = render_stop_reasons_appendix(status)
         if stops:
             markdown = markdown.rstrip("\n") + "\n\n" + stops
+        predictions = render_predictions_appendix(status)
+        if predictions:
+            markdown = markdown.rstrip("\n") + "\n\n" + predictions
         tradeoffs = render_tradeoff_appendix(status)
         if tradeoffs:
             markdown = markdown.rstrip("\n") + "\n\n" + tradeoffs
         missing_evals = render_missing_evals_appendix(status)
         if missing_evals:
             markdown = markdown.rstrip("\n") + "\n\n" + missing_evals
+        fix_elsewhere = render_fix_elsewhere_appendix(status)
+        if fix_elsewhere:
+            markdown = markdown.rstrip("\n") + "\n\n" + fix_elsewhere
+        rag = render_rag_appendix(status)
+        if rag:
+            markdown = markdown.rstrip("\n") + "\n\n" + rag
         smells = render_smells_appendix(status)
         if smells:
             markdown = markdown.rstrip("\n") + "\n\n" + smells
+        sub_agents = render_sub_agents_appendix(status)
+        if sub_agents:
+            markdown = markdown.rstrip("\n") + "\n\n" + sub_agents
+        owner = render_owner_questions_appendix(status)
+        if owner:
+            markdown = markdown.rstrip("\n") + "\n\n" + owner
+        spreads = render_label_spread_appendix(status)
+        if spreads:
+            markdown = markdown.rstrip("\n") + "\n\n" + spreads
         path = self.report_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(markdown, encoding="utf-8")
@@ -1138,6 +1737,7 @@ class ReportWriter:
         # One attempt, no retry ladder: on a fatal exit Kiln may be what
         # failed, and the report must not wait on it.
         await _add_issues_without_eval(ctx, status, retries=False)
+        status.external_defects = await read_external_defects(ctx, retries=False)
         path = self._write(render_fallback_report(status), status)
         ctx.log.event("report_written", path=path, fallback=True)
         return path
@@ -1158,6 +1758,7 @@ class ReportWriter:
         )
         await snapshot_memory(ctx, "report-before")  # the store at exit
         await _add_issues_without_eval(ctx, status)
+        status.external_defects = await read_external_defects(ctx)
         try:
             result = await call_with_retries(
                 ctx.dispatch.report_writer,

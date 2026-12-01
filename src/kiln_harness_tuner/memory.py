@@ -49,13 +49,16 @@ from kiln_harness_tuner.memory_schema import (
     CARRIED_KEYS,
     CONTENT_MAX_CHARS,
     DEFAULT_ISSUE_PRIORITY,
+    DROPPED_IDEA_TAG,
     EXPERIMENT_TRANSITIONS,
     FINDING_MAX_CHARS,
     HISTORY_TRUNCATION_MARKER,
+    IDEA_DROP_FAILURES,
     ISSUE_OVERVIEW_LEAD,
     ISSUE_TERMINAL_STATES,
     MERGE_TECHNIQUE,
     OVERVIEW_MAX_CHARS,
+    OWNER_QUESTION_TAG,
     PROBE_TAG,
     SCREEN_TAG,
     SETUP_DELIMITER,
@@ -66,6 +69,8 @@ from kiln_harness_tuner.memory_schema import (
     VAL_STATS_OVERVIEW,
     VAL_STATS_TAG,
     BaselineView,
+    DefectView,
+    DroppedIdea,
     ExperimentState,
     ExperimentView,
     FixOpening,
@@ -85,6 +90,7 @@ from kiln_harness_tuner.memory_schema import (
     baseline_seeded_overview,
     canonical_question,
     clamp,
+    defect_is_resolved,
     eval_ids_from_tags,
     eval_tag,
     experiment_label_for,
@@ -125,6 +131,11 @@ from kiln_harness_tuner.memory_schema import (
     val_stats_line,
     verdict_overview,
 )
+from kiln_harness_tuner.owner_questions import (
+    owner_decision_from_record,
+    owner_record_content,
+    owner_record_overview,
+)
 from kiln_harness_tuner.schemas import (
     BaselineRef,
     ErrorInfo,
@@ -132,12 +143,16 @@ from kiln_harness_tuner.schemas import (
     EvalDescription,
     ExperimentItem,
     ExperimentResult,
+    ExternalDefect,
     MergeWork,
     OpenUnknown,
+    OwnerDecision,
+    OwnerQuestion,
     ProbeItem,
     ProbeResult,
     PromotionDecision,
     RcChange,
+    RejectedIdea,
     ResidualGateResult,
     ScreenResult,
     SmellFinding,
@@ -363,8 +378,9 @@ def _fit_stateful(prefix: str, middle: str, suffix: str) -> str:
     """Compose `prefix + middle + suffix` within the overview cap by clamping
     ONLY the variable middle: the label prefix and the lifecycle state suffix
     (`— RUNNING` / `— FAILED …` / `— ABANDONED …` / `— REFUTED` /
-    `— PROMOTED …` / `— REJECTED AT VAL …`) are the vocabulary the whole loop
-    reads (`memory_schema.ExperimentState`) — they must survive truncation.
+    `— UNVERIFIED` / `— PROMOTED …` / `— REJECTED AT VAL …`) are the
+    vocabulary the whole loop reads (`memory_schema.ExperimentState`) — they
+    must survive truncation.
 
     When the prefix alone fills the room the suffix leaves, the PREFIX is cut
     and the suffix still lands whole. Otherwise the middle would get a zero
@@ -439,6 +455,106 @@ def _append_experiment_content(content: str | None, lines: str | list[str]) -> s
     added = lines if isinstance(lines, str) else "\n".join(lines)
     combined = f"{content}\n{added}" if content else added
     return _fit_experiment_content(combined)
+
+
+def _fit_verdict_content(text: str, code_lines: Iterable[str] = ()) -> str:
+    """Replacement-write clamp for an experiment VERDICT.
+
+    These lines are never dropped: the head lines
+    (`is_experiment_head_line`), the `next:` line, and `code_lines` (the
+    lines code added after the analyzer's content: `measurement:`, the
+    latency and cost lines). The analyzer's other lines are kept from the
+    top: its opening and its numbers table come first, so its
+    interpretation prose drops first. A line that does not fit is dropped,
+    and a later shorter line can still be kept. One `[… truncated …]`
+    marker stands where the first line was dropped
+    (kiln-harness-tuner-experiment-analysis skill).
+
+    When the kept lines alone are over the cap, the code lines are no
+    longer protected. When the head lines and `next:` alone are over the
+    cap, `_fit_experiment_content` clamps the text."""
+    if len(text) <= CONTENT_MAX_CHARS:
+        return text
+    lines = text.splitlines()
+    added = set(code_lines)
+    head = [is_experiment_head_line(line) or line.startswith("next:") for line in lines]
+    for protected in (
+        [h or line in added for h, line in zip(head, lines, strict=True)],
+        head,
+    ):
+        fitted = _keep_from_top(lines, protected)
+        if fitted is not None:
+            return fitted
+    return _fit_experiment_content(text)
+
+
+def _keep_from_top(lines: list[str], protected: list[bool]) -> str | None:
+    """`lines` with every `protected` line and the other lines that fit,
+    from the top, within the content cap. One `[… truncated …]` marker
+    stands where the first line was dropped. None when the protected lines
+    alone do not fit."""
+    used = sum(len(line) + 1 for line, p in zip(lines, protected, strict=True) if p)
+    budget = CONTENT_MAX_CHARS - used - len(TRUNCATION_MARKER)
+    if budget < 0:
+        return None
+    keep = list(protected)
+    for index, line in enumerate(lines):
+        if not keep[index] and len(line) + 1 <= budget:
+            keep[index] = True
+            budget -= len(line) + 1
+    out: list[str] = []
+    marked = False
+    for line, kept in zip(lines, keep, strict=True):
+        if kept:
+            out.append(line)
+        elif not marked:
+            out.append(TRUNCATION_MARKER)
+            marked = True
+    return "\n".join(out)
+
+
+def verdict_content(stored: ExperimentView, content: str) -> str:
+    """The content `record_verdict` writes, before the clamp: the analyzer's
+    content, then each carried line it dropped (`CARRIED_KEYS`), then the
+    `head_to_head_group:` line last. The stored group is the source of
+    truth; an analyzer variant never wins."""
+    carried = {
+        "issue": stored.issue_id,
+        "technique": stored.technique,
+        "idea": stored.idea,
+        "rc": stored.rc_id,
+        "reused rc": stored.reused_rc_id,
+        "change": stored.change_summary,
+        "generality": stored.generality,
+        "judge copy": stored.judge_copy,
+        "reference check": stored.reference_check,
+        "growth": stored.growth,
+    }
+    for key in CARRIED_KEYS:
+        value = carried[key]
+        if value is not None and kv_value(content, key) is None:
+            line = render_kv([(key, value)])
+            content = f"{content.rstrip()}\n{line}" if content else line
+    group = stored.head_to_head_group or kv_value(content, "head_to_head_group")
+    if group:
+        body = "\n".join(
+            line
+            for line in content.splitlines()
+            if (pair := kv_line(line)) is None or pair[0] != "head_to_head_group"
+        ).rstrip()
+        line = head_to_head_line(group)
+        content = f"{body}\n{line}" if body else line
+    return content
+
+
+def verdict_room(stored: ExperimentView, code_lines: list[str]) -> int:
+    """The chars the analyzer's `memory_content` can take: the content cap
+    less what code adds to it at the verdict. `code_lines` are the lines the
+    loop appends after the analyzer's content (the measurement line, the
+    latency and cost lines). Every carried line counts, as if the analyzer
+    dropped all of them, so the room is never too large."""
+    added = verdict_content(stored, "\n".join(code_lines))
+    return CONTENT_MAX_CHARS - len(added) - 1
 
 
 class MemoryWriter:
@@ -678,6 +794,137 @@ class MemoryWriter:
             per_issue[lever] = per_issue.get(lever, 0) + 1
         return attempts
 
+    async def rejected_ideas(self) -> list[RejectedIdea]:
+        """Each idea that failed at least once on an issue, over every run on
+        the task, with its count: the lasting record behind the
+        three-failures rule.
+
+        It is counted from the task's experiment records, which outlive a
+        run. The idea of an arm is `ExperimentView.idea_key`: the lever and
+        the technique document of its plan (`memory_schema.idea_key`). A
+        failure is an arm that ended REFUTED, NOT LANDED or DEAD END
+        (`ExperimentView.failed`).
+        An arm that measures a run config again (`reused rc:`) and the arm
+        that built it count once: failures are counted by run config, and an
+        arm with no run config counts by its own record. A merge has no one
+        issue and is not counted.
+
+        `dropped`: `IDEA_DROP_FAILURES` failures and no win on the issue. A
+        `dropped_idea` record keeps an idea dropped when the experiment
+        records that counted it are gone; a later win lifts the drop, and a
+        lifted record keeps nothing (`sync_dropped_ideas` stamps it). The
+        list has dropped ideas first, then the most failures. `arms` is in
+        the order of the memory listing."""
+        rows = await self._list(self.task_scope, [RecordKind.EXPERIMENT.value])
+        failures: dict[tuple[str, str], dict[str, str]] = {}
+        wins: dict[tuple[str, str], int] = {}
+        records = await self._get_many(row.id for row in rows) if rows else []
+        for record in records:
+            view = ExperimentView.from_record(record)
+            idea = view.idea_key
+            if view.issue_id is None or idea is None or view.is_merge:
+                continue
+            key = (view.issue_id, idea)
+            if view.won:
+                wins[key] = wins.get(key, 0) + 1
+            elif view.failed:
+                build = view.rc_id or view.reused_rc_id or f"record:{view.id}"
+                failures.setdefault(key, {})[build] = view.label or view.id
+        stored: dict[tuple[str, str], tuple[str, DroppedIdea]] = {}
+        for record in await self._dropped_idea_records():
+            parsed = DroppedIdea.parse(record.content)
+            if parsed is not None:
+                stored.setdefault((parsed.issue_id, parsed.idea), (record.id, parsed))
+        ideas: list[RejectedIdea] = []
+        for key in sorted(set(failures) | set(stored)):
+            issue_id, idea = key
+            arms = list(failures.get(key, {}).values())
+            memory_id, record_view = stored.get(key, (None, None))
+            keeps = record_view is not None and not record_view.lifted
+            count = len(arms)
+            if keeps and record_view.failures > count:
+                # The arms' records are gone: the dropped record has the count.
+                count, arms = record_view.failures, list(record_view.arms)
+            won = wins.get(key, 0)
+            ideas.append(
+                RejectedIdea(
+                    issue_memory_id=issue_id,
+                    idea=idea,
+                    failures=count,
+                    wins=won,
+                    dropped=won == 0 and (count >= IDEA_DROP_FAILURES or keeps),
+                    arms=arms,
+                    dropped_memory_id=memory_id,
+                )
+            )
+        ideas.sort(key=lambda i: (not i.dropped, -i.failures, i.issue_memory_id))
+        return ideas
+
+    async def _dropped_idea_records(self) -> list[MemoryRecord]:
+        rows = await self._list(self.task_scope, [DROPPED_IDEA_TAG])
+        return await self._get_many(row.id for row in rows) if rows else []
+
+    async def sync_dropped_ideas(
+        self, ideas: list[RejectedIdea]
+    ) -> tuple[list[RejectedIdea], list[RejectedIdea]]:
+        """Bring the `dropped_idea` records in line with `ideas`:
+
+        - write the record of each dropped idea that has none yet
+          (`DroppedIdea`: a task-scope `dead_end`, so a planner reads it
+          with the dead ends, in this run and in every later one);
+        - stamp ` — LIFTED <MM-DD>` on the record of an idea that a later
+          win lifted, once, so the record no longer reads as a dead end.
+
+        Returns `(written, lifted)`. `ideas` gets the new records' ids."""
+        written: list[RejectedIdea] = []
+        lifted: list[RejectedIdea] = []
+        for idea in ideas:
+            if not idea.dropped and idea.dropped_memory_id and idea.wins:
+                if await self._lift_dropped_idea(idea.dropped_memory_id):
+                    lifted.append(idea)
+                continue
+            if not idea.dropped or idea.dropped_memory_id is not None:
+                continue
+            record = DroppedIdea(
+                issue_id=idea.issue_memory_id,
+                idea=idea.idea,
+                failures=idea.failures,
+                arms=tuple(idea.arms),
+                date=self._iso_date(),
+            )
+            idea.dropped_memory_id = await self._post(
+                _fit_stateful(record.overview_head, record.overview_tail, ""),
+                self.task_scope,
+                record.render(),
+                [RecordKind.DEAD_END.value, DROPPED_IDEA_TAG],
+            )
+            written.append(idea)
+        return written, lifted
+
+    async def _lift_dropped_idea(self, memory_id: str) -> bool:
+        """Stamp a `dropped_idea` record as lifted. False when it is
+        already lifted, or is not a record code wrote."""
+        record = await self._get(memory_id)
+        parsed = DroppedIdea.parse(record.content)
+        if parsed is None or parsed.lifted:
+            return False
+        stamp = self._date()
+        lifted = DroppedIdea(
+            issue_id=parsed.issue_id,
+            idea=parsed.idea,
+            failures=parsed.failures,
+            arms=parsed.arms,
+            date=parsed.date,
+            lifted=stamp,
+        )
+        overview = _fit_stateful(
+            lifted.overview_head,
+            lifted.overview_tail,
+            f"{DroppedIdea.LIFTED_STAMP}{stamp}",
+        )
+        await self._patch(memory_id, {"overview": overview, "content": lifted.render()})
+        return True
+
     async def issues_by_eval(self) -> dict[str, list[str]]:
         """eval id → the ids of the task's `issue` records bound to it (the
         `eval_<id>` tag). The code-side promotion rule maps a regressed val
@@ -703,6 +950,56 @@ class MemoryWriter:
         )
         records = await self._get_many((s.id for s in summaries), retries=retries)
         return [IssueView.from_record(r) for r in records]
+
+    async def open_external_defects(
+        self, *, retries: bool | None = None
+    ) -> list[ExternalDefect]:
+        """Every open defect record of the task (`external_defect`, not
+        `RESOLVED:`), oldest first: the planner's input, the planner guard
+        and the report read them. The gateway operation
+        `record_external_defect` is their one writer. A record that has the
+        tag and not the content lines is kept with its overview alone: it
+        is shown, and it blocks nothing. One listing plus one `/by_ids`, and
+        no `/by_ids` when the listing is empty."""
+        summaries = await self._list(
+            self.task_scope, [RecordKind.EXTERNAL_DEFECT.value], retries=retries
+        )
+        records = await self._get_many(
+            (s.id for s in summaries if not defect_is_resolved(s.overview)),
+            retries=retries,
+        )
+        found: list[ExternalDefect] = []
+        for record in records:
+            view = DefectView.from_record(record)
+            if view.resolved:
+                continue
+            defect = view.defect
+            if defect is None:
+                found.append(ExternalDefect(memory_id=view.id, overview=view.overview))
+                continue
+            found.append(
+                ExternalDefect(
+                    memory_id=view.id,
+                    overview=view.overview,
+                    source=defect.source,
+                    kind=defect.kind,
+                    seen=defect.seen,
+                    checked=defect.checked,
+                    item_ids=list(defect.item_ids),
+                    blocked_item_ids=[
+                        i for i in defect.blocked_item_ids if i in defect.item_ids
+                    ],
+                    eval_ids=list(defect.eval_ids),
+                    rc_ids=list(defect.rc_ids),
+                    issue_ids=list(defect.issue_ids),
+                    harness=defect.harness,
+                    recorded_by=defect.role,
+                    run_id=defect.run_id,
+                    date=defect.date,
+                    later_reports=[note.removeprefix("- ") for note in defect.notes],
+                )
+            )
+        return found
 
     # ---- baseline record (reads for the loop; write = promote below) ----
 
@@ -870,7 +1167,10 @@ class MemoryWriter:
                 technique=work.technique,
                 head_to_head_group=work.head_to_head_group,
                 reused_rc_id=work.existing_rc_id,
+                technique_id=work.technique_id,
                 wildcard=work.wildcard,
+                target_items=tuple(work.target_items),
+                at_risk_items=tuple(work.at_risk_items),
             )
             # The technique is bounded before the label is
             # composed, so the label never fills the overview cap.
@@ -1042,6 +1342,18 @@ class MemoryWriter:
             exp_mem_id, {"content": _append_experiment_content(record.content, line)}
         )
 
+    async def record_growth(self, exp_mem_id: str, finding: str) -> None:
+        """Append the growth limit's `growth:` line to the RUNNING record
+        (`kiln_harness_tuner.growth`): a build over the limit, the one
+        rebuild, or why the check could not run. Carried past the verdict
+        (`CARRIED_KEYS`), like the `generality:` line."""
+        record = await self._get_experiment(exp_mem_id)
+        self._require_move(record, ExperimentState.VERDICT, "record its check")
+        line = render_kv([("growth", head_value(finding, FINDING_MAX_CHARS))])
+        await self._patch(
+            exp_mem_id, {"content": _append_experiment_content(record.content, line)}
+        )
+
     async def record_residual(self, exp_mem_id: str, gate: ResidualGateResult) -> None:
         """Append the residual-minibatch gate's lines to the RUNNING record: the result,
         the items still failing and the guards broken — `eval: id, id; eval: id` — so
@@ -1058,56 +1370,61 @@ class MemoryWriter:
             exp_mem_id, {"content": _append_experiment_content(record.content, lines)}
         )
 
-    async def record_verdict(self, exp_mem_id: str, res: ExperimentResult) -> None:
+    async def record_prediction(self, exp_mem_id: str, lines: list[str]) -> None:
+        """Append the graded prediction and the fix check
+        (`kiln_harness_tuner.predictions.grade_lines`) to the RUNNING record
+        of an arm that a stop rule ended. A completed arm's lines go on its
+        verdict (`items._execute_plan_item`)."""
+        record = await self._get_experiment(exp_mem_id)
+        self._require_move(record, ExperimentState.VERDICT, "record its grade")
+        await self._patch(
+            exp_mem_id, {"content": _append_experiment_content(record.content, lines)}
+        )
+
+    async def record_verdict(
+        self,
+        exp_mem_id: str,
+        res: ExperimentResult,
+        code_lines: Iterable[str] = (),
+    ) -> None:
         """PATCH the analyzer's verdict over the `— RUNNING` record. A
         refuted experiment (successful=False) gets a ` — REFUTED` overview
         suffix: the numbers tail alone reads
         success-shaped in memory listings. Suffix-protected like the other
         lifecycle stamps — it survives the overview cap whole, AFTER the
-        front-loaded label + numbers tail.
+        front-loaded label + numbers tail. An experiment that code found
+        unverified (`res.unverified_reason`: too few items differ for a win
+        or a loss) gets ` — UNVERIFIED` in its place: it is not a loss.
 
-        The verdict content REPLACES the opening block, so the three lines
-        later readers depend on are carried forward from the stored record:
-        `issue:` and `technique:` (appended only when the analyzer dropped
-        them) and `head_to_head_group:`, which ALWAYS lands last — inside
-        `_fit_content`'s protected tail region, so it survives the over-cap
-        clamp even when the analyzer re-cited it mid-content. The stored
-        group is the source of truth; an analyzer variant never wins."""
+        The verdict content REPLACES the opening block, so the lines later
+        readers depend on are carried forward from the stored record
+        (`verdict_content`). An over-cap result is clamped by
+        `_fit_verdict_content`: the head lines, `next:` and `code_lines` (the
+        lines code appended to the analyzer's content) stay, and the
+        analyzer's prose drops from its end. The analyzer is told its room
+        (`verdict_room`), so the clamp is the last resort."""
         # A `(technique)` after the label is the opening's shape, which reads
         # UNKNOWN with no suffix — the verdict drops it.
         overview = verdict_overview(res.memory_overview)
         if not res.successful:
             refuted = experiment_suffix(ExperimentState.REFUTED)
+            unverified = experiment_suffix(ExperimentState.UNVERIFIED)
+            suffix = unverified if res.unverified_reason else refuted
             # removesuffix keeps an agent-authored suffix from doubling.
-            overview = _fit_stateful("", overview.removesuffix(refuted), refuted)
-        content = res.memory_content
+            overview = _fit_stateful(
+                "", overview.removesuffix(refuted).removesuffix(unverified), suffix
+            )
         stored = await self._get_experiment(exp_mem_id)
         self._require_move(stored, ExperimentState.VERDICT, "record a verdict")
-        carried = {
-            "issue": stored.issue_id,
-            "technique": stored.technique,
-            "rc": stored.rc_id,
-            "reused rc": stored.reused_rc_id,
-            "change": stored.change_summary,
-            "generality": stored.generality,
-            "judge copy": stored.judge_copy,
-            "reference check": stored.reference_check,
-        }
-        for key in CARRIED_KEYS:
-            value = carried[key]
-            if value is not None and kv_value(content, key) is None:
-                line = render_kv([(key, value)])
-                content = f"{content.rstrip()}\n{line}" if content else line
-        group = stored.head_to_head_group or kv_value(content, "head_to_head_group")
-        if group:
-            body = "\n".join(
-                line
-                for line in content.splitlines()
-                if (pair := kv_line(line)) is None or pair[0] != "head_to_head_group"
-            ).rstrip()
-            line = head_to_head_line(group)
-            content = f"{body}\n{line}" if body else line
+        content = _fit_verdict_content(
+            verdict_content(stored, res.memory_content), code_lines
+        )
         await self._patch(exp_mem_id, {"overview": overview, "content": content})
+
+    async def analyzer_room(self, exp_mem_id: str, code_lines: list[str]) -> int:
+        """The chars the analyzer's `memory_content` can take on this record
+        (`verdict_room`)."""
+        return verdict_room(await self._get_experiment(exp_mem_id), code_lines)
 
     @staticmethod
     def _require_move(record: ExperimentView, to: ExperimentState, doing: str) -> None:
@@ -1628,6 +1945,43 @@ class MemoryWriter:
         records = await self._get_many(s.id for s in summaries)
         return [IssueView.from_record(r) for r in records]
 
+    async def open_smell_issues(self, rc_ids: Iterable[str]) -> list[IssueView]:
+        """Every smell issue that is not closed and that was found in one of
+        the run configs `rc_ids`, hydrated. One listing read, and no read at
+        all when `rc_ids` is empty."""
+        wanted = {f"{AUDITED_RC_TAG_PREFIX}{rc_id}" for rc_id in rc_ids}
+        if not wanted:
+            return []
+        summaries = await self._list(
+            self.task_scope, [RecordKind.ISSUE.value, SMELL_TAG]
+        )
+        records = await self._get_many(
+            s.id
+            for s in summaries
+            if wanted & set(s.tags)
+            and issue_state(s.overview) not in ISSUE_TERMINAL_STATES
+        )
+        return [IssueView.from_record(r) for r in records]
+
+    async def close_smell(self, issue_id: str, rc_id: str, basis: str) -> bool:
+        """Close a smell issue of an earlier baseline that the baseline
+        `rc_id` no longer shows: the `FIXED:` prefix and one line with
+        `basis`, code's own sentence. False, and no write, when the issue is
+        closed already: the loop never rewrites a decided issue."""
+        issue = await self._get_issue(issue_id)
+        if issue.state in ISSUE_TERMINAL_STATES:
+            return False
+        await self._patch(
+            issue_id,
+            {
+                "overview": set_state_prefix(issue.overview, IssueState.FIXED),
+                "content": _append_content(
+                    issue.content, IssueNote.smell_gone(self._date(), rc_id, basis)
+                ),
+            },
+        )
+        return True
+
     async def record_smell(
         self, finding: SmellFinding, rc_id: str, *, title: str | None = None
     ) -> str:
@@ -1868,6 +2222,59 @@ class MemoryWriter:
         """Single-question convenience over write_open_unknowns."""
         (memory_id,) = await self.write_open_unknowns([q])
         return memory_id
+
+    # ---- owner questions ----
+
+    def today(self) -> str:
+        """The date of an owner's answer, `YYYY-MM-DD`."""
+        return self._iso_date()
+
+    async def owner_decisions(self) -> list[OwnerDecision]:
+        """The owner questions that memory holds for this task, in the
+        order of the listing, each with its answer or `open`
+        (`kiln_harness_tuner.owner_questions`). They are task-scope
+        `constraint` records with the tag `owner_question`. One decision
+        for each question: the first record wins. A record that cannot be
+        read as one is left out."""
+        summaries = await self._list(
+            self.task_scope, [RecordKind.CONSTRAINT.value, OWNER_QUESTION_TAG]
+        )
+        decisions: dict[str, OwnerDecision] = {}
+        for record in await self._get_many(s.id for s in summaries):
+            decision = owner_decision_from_record(record)
+            if decision is not None:
+                decisions.setdefault(question_key(decision.question.question), decision)
+        return list(decisions.values())
+
+    async def record_owner_question(self, question: OwnerQuestion) -> str:
+        """POST one owner question with no answer, as an `OPEN: ` record,
+        and return its memory id."""
+        decision = OwnerDecision(question=question)
+        return await self._post(
+            owner_record_overview(decision),
+            self.task_scope,
+            owner_record_content(decision),
+            [RecordKind.CONSTRAINT.value, OWNER_QUESTION_TAG],
+        )
+
+    async def record_owner_answer(self, decision: OwnerDecision) -> str:
+        """Write the owner's answer on the question's own record, in place:
+        the overview loses its `OPEN: ` prefix and gets the answer. A
+        question with no record (its first write failed) gets one now.
+        Returns the memory id."""
+        overview = owner_record_overview(decision)
+        content = owner_record_content(decision)
+        if not decision.memory_id:
+            return await self._post(
+                overview,
+                self.task_scope,
+                content,
+                [RecordKind.CONSTRAINT.value, OWNER_QUESTION_TAG],
+            )
+        await self._patch(
+            decision.memory_id, {"overview": overview, "content": content}
+        )
+        return decision.memory_id
 
 
 # ---- screening results ----

@@ -54,7 +54,8 @@ going looking.
    wrapper of any tool. When the arm attaches a tool or a skill to a
    parent whose `structured_output_mode` sends the schema as a tool
    (`function_calling`, `function_calling_weak`, or `default` outside
-   Ollama and Docker Model Runner), Kiln refuses every call: set the mode
+   Ollama and Docker Model Runner), Kiln refuses every call, and
+   `create_run_config` refuses the config: set the mode
    on the same config by the fallback of the knowledge lever
    `levers/model.md` (step 4), and list it in `change`. The lever
    `levers/output_mode.md` gives the modes. `run_config_properties` are
@@ -62,34 +63,67 @@ going looking.
    config in one `POST`; a mistake means another new config, noted in
    `build_notes`.
 
+   A **`rag` arm** creates one new RAG config with `create_rag_config` and
+   attaches its `tool_id` on the new run config. The knowledge lever
+   `levers/rag.md` gives the steps. The operation refuses a document with
+   no extraction, a model outside the policy, an index over the budget and
+   a document that holds an eval item's input: a refusal is a dead end for
+   that config, not a reason to work around it. List the RAG config's id
+   and its new parts in `change`.
+
    A **`params` arm** is the smallest build there is: one `POST` of a run
    config identical to the parent except the named provider parameter(s),
    no new prompt, skill or tool. Its `change` block lists the one parameter
    and its old and new values, and everything else under `unchanged`. An
    **`output_mode` arm** is built the same way, with only
    `structured_output_mode` changed. The model and provider stay as the
-   parent has them unless the item names a new model. A new model takes
-   its own default `structured_output_mode` (`get_model_details` gives
-   it as `default_structured_output_mode`; keep the parent's when it is
-   absent, `default` or `unknown`), unless the item tests the output
-   mode. In both cases, list the mode change in
-   `change`. On a run config that attaches a tool or a skill, Kiln refuses
-   `function_calling`, `function_calling_weak`, and `default` outside
-   Ollama and Docker Model Runner: every call fails. When the new model's
-   default is one of them, use `json_schema` if you know the model supports
-   it (a probe, an earlier screen), else `json_instruction_and_object`.
+   parent has them unless the item names a new model. A new model or
+   provider takes the mode of the new pair, unless the item tests the
+   output mode: leave `structured_output_mode` out of
+   `run_config_properties`, name the parent in
+   `provenance.derived_from_ids`, and `create_run_config` sets it. That
+   mode is Kiln's default for the pair (`get_model_details` gives it as
+   `default_structured_output_mode`), or the parent's when the default is
+   absent, `default` or `unknown`. On a run config that attaches a tool
+   or a skill, Kiln refuses `function_calling`, `function_calling_weak`,
+   and `default` outside Ollama and Docker Model Runner: every call
+   fails, and `create_run_config` refuses the config. When the new pair's
+   default is one of them, the gateway sets
+   `json_instruction_and_object`. Name `json_schema` there if you know
+   the model supports it (a probe, an earlier screen). Read `notes` in
+   the answer of `create_run_config`: it gives the mode that the gateway
+   set, and it says when a swap keeps the parent's mode although the new
+   pair has another. In both cases, list the mode change in `change`.
    Invalid output or failed runs just after a swap point first to a wrong
    mode, not to a weaker model. The gateway refuses a model the run does not allow
    (`create_run_config` answers "… is outside the model policy"): then
    return `failed_expected` naming the refusal, and do not try another
    model.
 
-   **Skills WITH resource files** are authored as a complete bundle under
-   your `scratch_dir` and installed atomically with the
-   `install_skill_bundle` MCP tool — never `POST /skills` plus per-file
-   writes (writes into the project tree are denied); wire the returned
-   `tool_id` into the new run config, then smoke. Flat single-file skills
-   may still go through `POST /skills` as before. The full contract —
+   An **`input_transform` arm** changes only the template that renders
+   the task input into the first user message. The knowledge lever
+   `levers/input_transform.md` gives the template language, the steps and
+   the limits. Check the template with `validate_input_transform`: it
+   must compile, render on every train input (`render_failure_count: 0`),
+   and its `sample` must be the message you intend. Then
+   make one `POST` of a run config identical to the parent except
+   `input_transform` (`{"type": "jinja", "template": "…"}`). List the
+   fields that the template removes, cuts, renames or computes in
+   `change`. The lever applies to single-turn tasks only: when
+   `validate_input_transform` answers `applies: false`, or
+   `create_run_config` refuses the template for a multi-turn task, return
+   `failed_expected` with that sentence, and do not try another lever. On
+   every other arm, keep the parent's `input_transform`: copy it, or leave
+   it out and the gateway carries it (`null` removes it): code
+   ends an `input_transform` arm whose transform is the parent's, and an
+   arm that changes the transform on a multi-turn task.
+
+   **Every skill** goes through the `install_skill_bundle` MCP tool.
+   Write the complete bundle under your `scratch_dir`, then install it.
+   A flat skill is a bundle that holds only `SKILL.md`. You have no tool
+   that sends `POST /skills`, and writes into the project tree are denied.
+   Then wire the returned `tool_id` into the new run config, and smoke.
+   The full contract —
    bundle layout, name/description rules, the clone procedure, install
    semantics — is
    [references/skill-authoring.md](references/skill-authoring.md).
@@ -122,10 +156,20 @@ going looking.
    When the hypothesis names target items, smoke on one or two of THOSE
    (list them in `change.smoke_items`) — a generic input cannot exercise the
    mechanism. Note the smoke outcome in `build_notes`.
+   When the item carries `at_risk_items`, smoke on one of those too. The
+   parent passes these items, and the planner expects that the change could
+   break them. Compare the output with the parent's on the same item. When
+   the change alters an answer that it has no reason to alter, the rule is
+   too wide: give it its condition before you return. After the train
+   measurement, code grades the target items and the at-risk items, and
+   writes on the record which passing items broke.
    **The smoke must show the mechanism ENGAGED**. A tool arm
    whose smoke traces carry zero `tool_calls`, a skill arm whose skill was
-   never read, a params arm whose output is byte-identical to the parent's,
-   an output-mode arm that never parsed — these are not built, whatever the
+   never read, a sub-agent arm whose smoke drives answer
+   `sub_agent_calls: 0`, a params arm whose output is byte-identical to the
+   parent's, an output-mode arm that never parsed, an input-transform arm
+   whose first user message in the trace is the raw input or fails to
+   render — these are not built, whatever the
    run config says. Do not ship them to measurement: a full measurement
    only learns the same thing again, at full price. Instead write the `dead_end` (`NOT VIABLE: <mechanism> did not engage
    under <config> — <counts>`) and return `failed_expected` with that
@@ -138,6 +182,14 @@ going looking.
    are files"). `Grep` it for the tool's name or the skill's file to count
    the calls and reads, and `Read` the lines around a hit to see the
    arguments and the result.
+   A **`sub_agent` arm** creates the sub-agent with ONE call,
+   `create_sub_agent`, then attaches its `tool_id` on the new run config.
+   The knowledge lever `levers/sub_agent.md` gives the steps, the rules of
+   the object and the limits. The sub-agent's prompt is text that you add:
+   the sections "Train labels" and "Text you add" below apply to it as
+   they apply to the subject's prompt. In `change`, give the tool id, the
+   sub-agent's task id, its run config id and its model, and the line of
+   the subject's prompt that says when to call it.
 6. Return `rc_id` + `build_notes` + **`change`** (required by this skill;
    optional only in the schema so older transcripts still parse). `change`
    is the human-readable record of what this run config IS, shown on the
@@ -153,9 +205,24 @@ going looking.
    - `smoke_items` — the named target items you smoked on, if any.
    `build_notes` stays for the analyzer: compromises, a surface shared with
    other likely fixes, anything the numbers alone will not explain.
+7. Return **`technique_id`**: the id of the technique document of the
+   `kiln-harness-tuner-knowledge` skill that this build follows (its file
+   name without `.md`, for example "remove-or-scope-tools"). When the item
+   names one (`work.technique_id`) and you built that technique, return the
+   same id. When you built something else, return the id of what you built,
+   or `null` when the change follows no technique document, and for a
+   merge. Never return the item's id for a change that does not follow it:
+   code reads that document's "If it does not move the evals" only when
+   the item and the build name the same id, and its `Keep it.` lets a
+   candidate with no gain be promoted when val shows no loss.
 
 ## Train labels, and what you may not copy from them
 
+`get_failure_cards` gives one card for each train item a run config
+fails on an eval: the input, the output, what was expected, a matching
+success and, when a reader left one, a note on the step that lost it
+(`kiln-harness-tuner-gateway`, "Failure cards"). Call it with the item's
+`target_items` as `item_ids` to see what the arm is built to fix.
 `get_train_expected` returns a train item's expected output (the eval
 input's `reference`, what a code eval compares against) and its tags. Read
 it beside `get_train_results` to see what a failing item should have
@@ -165,8 +232,9 @@ trace folder for `TOOL_ERROR` or a tool name, and `Read` the failing trace
 around the hit. For a speed or cost lever, read the run config's
 `_stats.md` first: turns, tool calls by tool, tokens and the largest tool
 results per item. Write the RULE
-into the prompt, a skill or a code tool, never the value: no train item's
-id, number, sentence or expected value, in any of the three. Code searches
+into the prompt, a skill, a code tool or an input transform's template,
+never the value: no train item's
+id, number, sentence or expected value, in any of the four. Code searches
 every build for exact copies of those before the train measurement, and a
 copy is a leak (next section). An example in your text uses invented values.
 
@@ -188,10 +256,16 @@ copy is a leak (next section). An example in your text uses invented values.
 
 `rejected_rc_id` and `generality_findings` are set. Before the train
 measurement, code checked what your earlier build added to the parent's
-prompt, to the text of its attached skills and to its code tools. It found
+prompt, to its input transform's template, to the text of its attached
+skills and to its code tools. It found
 text that memorises the train set or games the measurement — each finding
 quotes it. A finding that starts `exact match:` is a train string code found
-copied verbatim; the others are a reviewer's reading.
+copied verbatim. A finding that starts `trace copy:` is a run of eight or
+more words that code found in a train trace of the parent: in the judge's
+reason, in the agent's output or in a user turn. The others are a
+reviewer's reading. A build over the growth limit gets no review, only the
+code checks, so its rebuild is the first build the reviewer reads. For a `trace copy:` finding, state the rule behind the
+passage in your own words. Do not quote a trace.
 Build a NEW run config for the same item, from the same parent, with the
 same mechanism and without that text: replace a named entity, id, value or
 expected answer with the general rule or method behind it, and drop a
@@ -206,9 +280,10 @@ that text, that is the answer — return `failed_expected` and say so.
 `rejected_rc_id` and `judge_copy_findings` are set (either or
 both of `generality_findings` and `judge_copy_findings` can be set on the one
 rebuild). Right after your earlier build, code searched its WHOLE text — the
-prompt, every file of the attached skills and code tools — for text copied
-from the active evals. Each finding names the place (`the prompt`, `skill
-<name>, <file>`, `code tool <name>, <file>`), the eval object it copies (`the
+prompt, the input transform's template, every file of the attached skills
+and code tools — for text copied from the active evals. Each finding names
+the place (`the prompt`, `the input transform`, `skill <name>, <file>`,
+`code tool <name>, <file>`), the eval object it copies (`the
 judge of eval X`, `the spec of eval X`, `the description of eval X`, or an
 eval's full name) and the copied passages. A copy is a run of eight or more
 words shared with that text, or the eval's name, that the baseline's prompt
@@ -225,12 +300,31 @@ traces, not from the eval: do not reuse the eval's sentence, a shortened
 copy of it, or the eval's name. Do not reuse `rejected_rc_id` and do not edit
 it. Say in `build_notes` what you changed for each finding. This is your only
 rebuild: if the new build still copies eval text, the experiment ends before
-it is measured. The promotion gate checks the prompt again later and blocks
-a copy that gets past this point.
+it is measured. The promotion gate checks the prompt and the input
+transform again later and blocks a copy that gets past this point.
 
 Write every rule in your own words on a first build too: never paste a judge
 prompt, a spec or an eval description into the prompt, a skill or a code
 tool, and never name an eval.
+
+## A rebuild after a growth refusal
+
+`rejected_rc_id` and `growth_findings` are set (with or without the findings
+of the other checks). Right after your earlier build, code measured the
+size of its WHOLE harness — the characters of the prompt and of the text
+files of the attached skills and code tools, and the bytes of their other
+files — and that of its parent. Your build added more than the limit for
+one change. The finding gives both sizes, the limit, and the places that
+added the most. A merge is one change too.
+
+Build a NEW run config for the same item, from the same parent, with the
+same mechanism and with less text: keep the rule or the method, and remove
+the data, the long lists and the repeated text. If the item needs a large
+body of reference material, say so in `build_notes`. Do not reuse
+`rejected_rc_id` and do not edit it. This is your only rebuild: if the new
+build is still over the limit, the experiment ends before it is measured.
+If the item cannot work with less text, that is the answer — return
+`failed_expected` and say so.
 
 ## A rebuild after a dangling reference
 
@@ -271,12 +365,15 @@ mention.
   those exact inputs before the full split. A prompt, skill or tool that
   names their record numbers, reference codes, person names or any value only
   those inputs contain would pass the trial by memorising them and fail
-  everything else — and val would then reject it. Fix the mechanism the
+  everything else — and val would then reject it. The same rule applies to
+  the item's `at_risk_items`: never write an exception for one of them by
+  its values. Fix the mechanism the
   hypothesis names (the route, the check, the rule); read the target
   traces to understand the failure, not to copy from them. Code checks
   this before any train spend: a reviewer reads what
-  your build added to the prompt and to the attached skills' text, and a
-  leak costs you the one rebuild above.
+  your build added to the prompt, to the input transform, to the attached
+  skills' and code tools' text, and to a sub-agent's prompt and tool
+  description, and a leak costs you the one rebuild above.
   Naming a tool or a skill the prompt needs is not a leak.
 
 - You finish before results exist. **Never touch evals, splits, eval
@@ -320,6 +417,9 @@ levers) ·
 `kiln-harness-tuner-gateway` (every Kiln operation your role has) ·
 `kiln-task-setup` (the run-config/prompt/skill build procedure + known bugs) ·
 `kiln-harness-tuner-code-tool-authoring` (new_tool lever) ·
+the knowledge lever `levers/sub_agent.md` (sub_agent lever) ·
+`kiln-harness-tuner-knowledge`, `references/levers/input_transform.md`
+(input_transform lever) ·
 `kiln-harness-tuner-knowledge` (its `references/builder.md` lists each
 technique and each lever: how to build the technique on your item, and how
 to check that it took effect) · `memory` (discovery-write conventions) ·

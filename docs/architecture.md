@@ -146,7 +146,8 @@ Then:
    exactly). The call is `POST …/run` on the shortest train item (as
    plaintext when the task has no input schema), with the task's simple
    prompt, no tools, the lowest thinking level the server offers and, for
-   another model, the structured output mode Kiln suggests for it. So it
+   another model, the structured output mode that a swap to it takes
+   (`output_modes.swap_mode`, section 16, "The output mode"). So it
    costs one short prompt and one short answer. Its cost is booked as
    `spend`, source `model_preflight`. A model whose context window (when
    Kiln's model list gives one) is smaller than the baseline's prompt and
@@ -181,8 +182,8 @@ Then:
 11. **The baseline audit** (`generality.audit_baseline`).
     The generality check (section 4) reads only what a build adds, so text
     the baseline already carries is never checked. Once per baseline, the
-    same two checks read its WHOLE prompt, skills and code tools as if all
-    of it were added: the free exact-match search first, then one
+    same two checks read its WHOLE prompt, input transform, skills and code
+    tools as if all of it were added: the free exact-match search first, then one
     `generality_review` session only when the search finds nothing. A leak
     becomes one `baseline_audit` issue, bound to no eval, that asks for a
     scrub; an open one for the same baseline skips the audit next run. It
@@ -200,8 +201,8 @@ Then:
 13. **The noise check**, only with `--noise-check N`
     (`run_noise_check`). Paid, estimated before it spends. Section 5.2.
 14. **The reconnaissance battery.** Wave 0. Skipped with `--no-recon`.
-    Shaped by the baseline's tools, skills and output mode
-    (`probes.recon_items`). Its
+    Shaped by the baseline's tools, skills and output mode, and by the
+    task's output schema (`probes.recon_items`). Its
     drives take the same route as the timing drives: one-item train eval
     jobs on a task that needs them.
 15. **The opening screen**, under `speed` and `cost` only
@@ -232,15 +233,24 @@ Per wave, in order:
    once for each baseline: on wave 1, and on the wave after a promotion,
    when the run config differs from the one last reviewed. The smell
    detectors in code run first, then one `baseline_review` session, and
-   code writes one `smell` issue for each finding (section 18). No session
-   runs with `--no-design-review` or on a wrap-up wave; the detectors
-   still run. It never raises, apart from a quota error. The review is part
+   code writes one `smell` issue for each finding (section 18). Then code
+   closes each open smell issue of an earlier baseline that this baseline
+   no longer shows (section 18.6). No session runs with
+   `--no-design-review` or on a wrap-up wave; the detectors still run. It never raises, apart from a quota error. The review is part
    of the wave: the clock is not checked again after it, so a review that
    ends past the time limit is still followed by this wave's plan.
+   **The questions to the owner** (`owner_questions.settle_owner_questions`)
+   follow it, once for each baseline: what only the owner can decide, from
+   the review and from earlier runs on the task (section 18.7). On wave 1
+   of a run that can ask, the run waits for the answers, for a limited
+   time. It never raises, apart from a quota error.
 5. **Plan.** One `batch_plan` dispatch. Its input carries the present
    baseline's detections (`BatchPlanInput.detections`), each with the
    baseline reviewer's reading of it (`smells.run.planner_detections`),
-   and it reads the `smell` issues from memory with the other issues. A
+   and it reads the `smell` issues from memory with the other issues. It
+   also carries the owner's answers (`owner_answers`) and the owner
+   questions with no answer (`open_owner_questions`), next to the
+   guidance. A
    hard failure exits the run (`planner_failed`) — it is the loop's
    brain, and another attempt after the
    retry ladder only burns budget. **The eval-building guard**
@@ -257,7 +267,34 @@ Per wave, in order:
    the same wave, with the drops in its input (one
    `plan_all_items_dropped` event). If that plan also has no item left, the
    run exits `empty_plan`. The report names each open issue that has no eval
-   (section 11).
+   (section 11). **The three-failures rule** (`orchestrator._rejected_ideas`)
+   runs before each plan: code counts the failed arms of each idea on each
+   issue (`MemoryWriter.rejected_ideas`, section 8), writes a
+   `dropped_idea` record for each idea that reached three failures and has
+   none (one `idea_dropped` event each), and gives the list to the planner
+   (`BatchPlanInput.rejected_ideas`). A planned fix arm on a dropped idea
+   is logged (`dropped_idea_planned`) and still runs: the key of an idea is
+   coarse, so the planner keeps the last word. **The planner's failure
+   notes** (`BatchPlan.failure_notes`) are stored for the failure cards
+   (section 12) before the wave runs. **The defect guard**
+   (`items.apply_defect_guard`): the plan's input carries each open defect record
+   (`BatchPlanInput.external_defects`, section 8): a defect outside the
+   harness, which no experiment can fix. After the planner returns, code
+   reads the records again, because the planner can have recorded one in
+   that session. For each fix arm, code removes from `target_items` the
+   train items that a record blocks. It drops an arm whose targets were all
+   blocked, and an arm with no target on an issue that a record with
+   blocked items names. Each action is one `defect_guard` event and one
+   line, and each later planner input lists the lines
+   (`defect_guard_lines`). A plan with no item left is planned once more,
+   as for the eval-building guard. The guard changes what an arm targets,
+   never what is measured: a blocked item stays in every measurement. A
+   merge, a probe, a measurement item and a screening candidate are left as
+   they are. A failed read of the records is logged
+   (`external_defects_unavailable`) and uses the records of the last read
+   that worked. A record of an earlier run can name an item that a later
+   split change made held out: the planner's copy leaves such ids out, and
+   leaves out a record with no train item left (`analyzer.heldout_ids`).
 6. **Optionally, screening rounds** (`_screening_phase`). When the plan
    carries `screen` instead of items, code measures every variant it names
    on the screening subset and calls the planner again with the table
@@ -330,6 +367,7 @@ where one-crack and eval-freeze are visible.
 | `eval_only` | experimental, off by default (section 3.2): one `eval_build` dispatch. Reproduced → link the eval to the issue. Not reproduced → mark the issue `WONT_FIX:` with the reason. Both are useful outcomes. |
 | `measure_issue_baseline` | pure code. Run the issue's existing eval against the baseline on train, apply the headroom rule, PATCH the issue. No builder, no analyst, no new run config. |
 | `remeasure` | pure code. Re-drive only the items an existing run config never stored a row for. |
+| `repeat` | pure code. Measure an existing run config again, on a clone, on train items it has stored rows for. Evidence about noise, never an arm. Section 5.3. |
 | `probe` with a `check` | pure code. Fork the parent, attach a throwaway surface, apply overrides, drive a few train items, count in the traces. |
 | `probe` without a `check` | one short `probe` agent session that reads the traces. |
 | `experiment` (fix or merge work) | the full path below. |
@@ -345,9 +383,36 @@ The full path:
    exists before anything can fail.
 3. One `create_experiment_rc` dispatch. It builds one new run config, stamps
    provenance, smokes it for execution, and **exits before any results exist**.
+   **The input transform check**
+   ([`input_transform.py`](../src/kiln_harness_tuner/input_transform.py)).
+   The input transform is the Jinja template on the run config that renders
+   the task input into the first user message. It is a lever of its own
+   (`technique: input_transform`), for single-turn tasks only. Code reads
+   the built run config and its parent, before any review:
+   - an item that names the lever on a multi-turn task ends `dead_end`
+     before its build session;
+   - an arm that changes the transform on a multi-turn task ends
+     `dead_end`;
+   - an item that names the lever and whose transform is the parent's ends
+     `dead_end`, as `lever not applied`;
+   - an arm that changes the transform goes on, with an `input_transform`
+     event (`status: changed`) that gives the size of the parent's
+     template and of the arm's.
+   After the train measurement of an arm that changed the transform, code
+   compares the first user message of each stored train row with the
+   parent's on the same item. That message is the rendered template. A
+   message that differs on one paired item is `applied`. The same message
+   on every paired item, with at least 2 of them, is `not_applied`. An item
+   that names the lever then ends `dead_end`, with no analysis session.
+   Another arm (one that changed the transform with no effect, for example
+   a copy with one more blank line) goes on: its own lever is what it
+   measures. Fewer pairs are `unverified`, and the item goes on. The verdict is an `input_transform`
+   event, and the experiment record gets one `input transform: …` line
+   with the change and the verdict.
 4. **The generality check**
    ([`generality.py`](../src/kiln_harness_tuner/generality.py)). When the built prompt
-   text, the text of its attached skills, or its attached code tools
+   text, the template of its input transform, the text of its attached
+   skills, or its attached code tools
    (their code and the description the model is shown) differ
    from the parent's, two checks run, in order:
    - **The exact-match pre-check**, in code, free. Every train item's id,
@@ -357,8 +422,27 @@ The full path:
      fifth of the train items is boilerplate; a string the parent or the
      task's instructions already have is not added. A match is a leak, and
      the review does not run.
+   - **The trace-copy pre-check**, in code, free, with the exact-match
+     pre-check. Agents read the parent's train traces as files, so a build
+     can copy a passage from one. Every eight-word run of the lines the
+     build added is searched for in the trace files of the PARENT run
+     config in the run's trace folder (section 12), in three parts of each
+     trace: the judge's reason, the agent's output and reasoning, and the
+     user turns. Four kinds of run are not a copy: a run that the parent's
+     text, the task's instructions or the parent's `_system/` files (the
+     system prompt and the tool definitions as Kiln sent them) have; a run
+     of a train input (the exact-match pre-check has those); a run that a
+     tool result of those traces has (text from the environment, which a
+     build may move into the harness); and a run in the traces of more
+     than a fifth of the items read (and of more than two), or of every
+     item read when there are two or more. A match is a leak — the finding
+     starts `trace copy:` — and the review does not run. The search runs
+     in a worker thread and reads at most `TRACE_COPY_MAX_BYTES` (64 MiB)
+     of files; a `generality_traces_unread` event counts the trace files
+     it left out.
    - **The review.** One `generality_review` session (no tools) reads what
-     the build added to the prompt, to the skills and to the code tools (a
+     the build added to the prompt, to the input transform, to the skills
+     and to the code tools (a
      diff against the version each new one replaces), beside the task's
      instructions, up to 12 train inputs (the target items first) and their
      expected outputs, and names text that memorises the train set or games
@@ -371,18 +455,22 @@ The full path:
    Each finding is a `generality:` line on the experiment record, carried past
    the verdict. A review that cannot run is logged, written on the record, and
    does not stop the item; so does skill or code-tool text that cannot be
-   read (the rest is then reviewed alone).
+   read (the rest is then reviewed alone). The text of an attached
+   sub-agent is checked in the same way as a code tool's files, by this
+   check and by the judge-copy check (section 20.3).
    **The judge-copy check**
    ([`judge_copy.py`](../src/kiln_harness_tuner/judge_copy.py)) runs at the same
    point, on every build, merges included. It uses the matcher of the
    gate's integrity check (a) (section 9) on the WHOLE text of the run
-   config — its prompt and every file of its skills and code tools — not
+   config — its prompt, the template of its input transform and every
+   file of its skills and code tools — not
    only on the added lines, so a phrase that a parent carries is found. It
    compares that text with the judge prompts, eval configs, specs and
    descriptions of the active evals, and with their names. The exempt text
    is the **baseline's**, not the parent's: for the prompt, the baseline's
    prompt and the task's instructions (the gate's own rule, so a prompt that
-   passes here passes check (a) while the evals stay the same); for a skill
+   passes here passes check (a) while the evals stay the same); for the
+   input transform and for a skill
    or code-tool file, the baseline's whole text and the task's
    instructions. The parent is not exempt, because an inherited phrase comes
    from the parent. A hit shares the one rebuild with the generality check:
@@ -394,6 +482,26 @@ The full path:
    with a line, and a `judge copy: …` detail line on the item. Code only,
    no spend. A check that cannot read its inputs is logged and does not
    stop the item.
+   **The growth limit**
+   ([`growth.py`](../src/kiln_harness_tuner/growth.py)) runs at the same
+   point, on every build, merges included, and runs first of the four. It
+   measures the size of the WHOLE harness of the built run config — the
+   characters of its prompt and of each text file of its skills and code
+   tools, and the bytes of each other file of them (a binary file, or one
+   over 256 KiB, which the text readers leave out) — and subtracts the size
+   of its parent. A build that adds more than `GROWTH_LIMIT_CHARS` (200,000)
+   is over the limit. The count is the net change, so a skill replaced by
+   one of the same size, or text moved from a skill into the prompt, adds
+   nothing. A build over the limit is rebuilt whatever the other checks
+   find, so its generality check runs the free pre-checks and no review
+   session. A build over the limit shares the one rebuild: `growth_findings` holds
+   one finding, with both sizes, the limit and the places that added the
+   most. A rebuild still over the limit ends the item `dead_end` before any
+   train spend. A reused run config is checked and never rebuilt. The
+   finding is a `growth:` line on the record, carried past the verdict, a
+   `growth` event with a line, and a `growth: over — …` detail line on the
+   item. Code only, no spend. When text of either run config cannot be
+   read, the check is logged as `unchecked` and does not stop the item.
    **The reference check**
    ([`reference_check.py`](../src/kiln_harness_tuner/reference_check.py)) runs at the
    same point, on every build, merges included. It looks for names that
@@ -429,14 +537,64 @@ The full path:
    check. Every check is a `reference_check` event with a line. Code only,
    no spend. A check that cannot read its inputs is logged and does not
    stop the item.
-5. `run_experiment_analysis` — code. Section 7.
-6. One `analyze_experiment_results` dispatch, given the item, the run-config
-   id, the numbers and the memory id. It has data and ids, never edit surface.
-7. Code writes the verdict to the experiment record.
+   **The RAG check**
+   ([`rag_lever.py`](../src/kiln_harness_tuner/rag_lever.py)) runs before
+   the three checks above, and again on the one rebuild. It reads the two
+   run configs. An item whose `technique` is `rag` and whose run config
+   attaches no RAG tool (`kiln_tool::rag::<id>`) that its parent does not
+   ends `dead_end`, "lever not applied". For each RAG tool that the run
+   config adds, under any technique, code reads the documents that the RAG
+   config indexes (their extracted text on disk) and every eval item of the
+   task in every split. A document that holds the whole input of an eval
+   item ends the arm `dead_end` (event `rag`, status `blocked`) before any
+   train spend; a check that cannot read every document blocks too. A
+   document that holds the whole expected output of an eval item is a flag
+   in the wave log only (event `rag_reference_flag`): it comes from held-out
+   items too, so no record that a loop agent reads carries it. A run config
+   or a RAG config that cannot be read ends the item `failed_infra`. Otherwise the change is a `rag` event
+   (status `changed`) and, after the train measurement, code reads the
+   stored train rows of the arm: the search tool is called in one of them
+   (applied), in none of two or more (`dead_end`, "lever not applied"), or
+   there are too few traces (unverified). The line goes on the record.
+   Section 19 has the lever.
+5. The measurement (section 16), then **the graded prediction**
+   ([`predictions.py`](../src/kiln_harness_tuner/predictions.py)), code, no
+   spend. A fix item can name train items: `target_items`, the items the
+   change should fix, and `at_risk_items`, the items the parent passes that
+   the change could break. The opening of the experiment record lists both
+   (`target items:`, `at-risk items:`). On the rows that the measurement
+   judged, code gives each named item one result: `fixed` or
+   `still_failing` for a target item, `held` or `broke` for an at-risk
+   item, `wrong_side` when the parent's result is not what the role needs,
+   `not_measured` when the item has no row (it is not a train item of a
+   targeted eval, or the arm stopped before it). Every arm with a candidate
+   row is graded, a merge too: an arm that names no item gets the break
+   lines only. Then **the fix check**, on
+   the same rows: every target item with a result passes, and the passing
+   items that broke are not clearly above noise. That half is the test of
+   the guard half of `residual` (`stop_rules.guard_breaks`: one-sided exact
+   binomial against the mean of max(the run's noise flip rate, the item's
+   fragility), alpha 0.05, one look), on every judged pass, not on four
+   guards. The lines go on the record (`predicted fixes:`, `predicted
+   risks:`, `breaks not predicted:`, `fix check: ok — …` or `fix check:
+   FLAG — …`), and the record clamp never drops them. An arm that a stop
+   rule ended gets them on its `— RUNNING` record before its stamp, with
+   `(on the items judged before the arm stopped)`; a completed arm gets
+   them after the analyzer's content. The grade is a `prediction_grade`
+   event, `ItemOutcome.prediction`, `AnalysisInput.prediction` and the next
+   planner's `BatchPlanInput.graded_predictions`, and the report has a
+   table of it. **A flag is caution, not a verdict.** It changes no stop
+   rule and no part of `successful`: a prediction sets the caution, never
+   the verdict, the same rule as the `prediction_miss` override below.
+6. `run_experiment_analysis` — code. Section 7.
+7. One `analyze_experiment_results` dispatch, given the item, the run-config
+   id, the numbers, the graded prediction and the memory id. It has data and
+   ids, never edit surface.
+8. Code writes the verdict to the experiment record.
 
 One-crack is step 3 ending before step 5 begins — the one rebuild in step 4
 happens before any result exists too. Eval-freeze is step 1 happening before
-step 3, and step 6 happening after. Both are **sequencing**.
+step 3, and step 7 happening after. Both are **sequencing**.
 The gateway enforces part of each: only the eval builder
 has eval-writing operations, and they accept only an eval that the same run
 created; the builder can rename a run config but not change its
@@ -590,6 +748,77 @@ re-drive change rate of the pass/fail rows is also the noise flip rate of
 the `guard_losses` stop rule (section 16). Under quality it is the noise
 flip rate of the guard half of the `residual` stop rule (section 16).
 
+### 5.3 Repeat measurements
+
+[`repeats.py`](../src/kiln_harness_tuner/repeats.py). The planner asks for
+one with a `repeat` item (`rc_id`, `eval_ids`, optional `max_items`,
+`reason`), on train only. It measures an existing run config again on the
+train items it has stored rows for, and compares each item with its stored
+row. It uses the re-drive of section 5.2: a clone of the run config (the
+same properties, a new id, named `REPEAT <item id> of <rc>`), each named eval's
+default config run on it, narrowed to the sample. There is no re-judge
+pass: the noise check measures judge noise alone.
+
+**The sample.** For each eval, the items with a stored train row that has
+a value on every comparable score. `max_items` takes the first N by a hash
+of the item id (`noise.sample_items`), so an arm and the baseline with the
+same stored items get the same sample. Each row carries `items_key`, a
+short hash of the compared items: two rows with the same key compared the
+same items.
+
+**What code refuses**, before any spend, with the item `failed_infra` and
+the reason: a run config the task does not have; a run config outside the
+model policy or on a model the preflight flagged this run
+(`require_policy`); a run config with no stored train row on any named eval (a
+`remeasure` comes first); and a run config that code made to measure or
+to probe (a `REPEAT …` or `NOISE …` clone, a `PROBE …` fork). The last rule
+holds everywhere a plan names a run config: an experiment whose
+`parent_rc_id` or `existing_rc_id` names one fails before any session; a
+probe whose `parent_rc_id` names one is answered `unclear` with the reason;
+a screening candidate whose parent or `rc_id` names one is not made. A plan
+carries at most four `repeat` items (`MAX_REPEATS_PER_PLAN`), never two on
+the same (run config, eval), and none in a probe phase.
+
+**Spend.** Before any spend, one line gives an estimate from the run
+config's own stored rows (`repeats.estimate`: one drive and one judgment
+for each sampled (eval, item)). It is an upper bound where evals share a
+V2 trace, and right where a legacy judge config drives inside its own job. The estimate must fit
+`budget.hard_max_usd`, the most one candidate may take (section 16, "The
+spending cap"), read when the item starts: what is left of the run
+budget after the holds of the candidates measured beside it. When it
+does not, the item ends `capped`, nothing is spent, and the reason gives
+the `max_items` that fits. While it runs, the item holds its estimate in
+`BudgetHolds`, so an arm measured beside it does not size its cap against
+the same dollars. The spend is booked as `spend` source `repeat`, in the
+provider lane.
+
+**The result.** One `RepeatRow` per (eval, score): `items`, `changed`
+(the outcome for pass/fail, read on the raw value at 0.5 as the statistics
+read it; the value for a rating), `improved` and `worsened` in the score's
+good direction, `mean_abs_change` for a rating, and each measurement's
+score on the compared items (`stored_score`, `repeat_score`: the pass rate
+for pass/fail, the raw mean for a rating). `repeat_index` counts the repeats of the
+same (run config, eval) in the run. Each repeat is compared with the stored
+rows, never with an earlier repeat.
+
+**Where it goes.** The rows stay in Kiln on the clone. The `repeat` event
+of the wave log holds the whole `RepeatResult`, with the clone's id, and
+the status fold keeps it (`RunStatus.repeats`) for the report's
+"Repeat measurements (code-computed)" appendix. `Ctx.train_repeats` holds
+the rows: every later planner gets them (`BatchPlanInput.train_repeats`),
+and an analyst gets the rows on its arm's run config, the parent and the
+baseline, for the evals of its bundle (`AnalysisInput.train_repeats`).
+Nothing goes to memory.
+
+**What it does not change.** No comparison, statistic, stop rule or
+promotion reads a clone's rows: the bundle and the val gate compare the
+first measurement of each side. A repeat changes neither `train_noise`
+nor the noise flip rate of the stop rules, which only the noise check
+sets: a repeat's sample is the planner's choice, not a fixed sample of the
+baseline. `repeats.repeat_rows` reads each repeat of a (run config, eval)
+back, by item. Nothing in the loop calls it yet: a rule that counts support
+across repeats starts there.
+
 ## 6. Splits
 
 The rule from [concepts.md](concepts.md), with the access matrix that enforces
@@ -616,8 +845,10 @@ zero numbers:
 2. `— REJECTED AT VAL <date>` on a candidate the gate passed over, with one
    `- rejected at the val gate …` line. Code chooses its reason
    (`ValRejection`): passed over for the winner, the eval ids that dropped
-   beyond doubt, no targeted gain, a targeted gain not beyond doubt, or "not
-   promoted at val" when code cannot tell. Never a number, an item id, a
+   beyond doubt, unverified (too few val items differ, section 7.3), no
+   targeted gain, a targeted gain not beyond doubt, val evidence with holes
+   at repeated gates of one run, or "not promoted at val" when code cannot
+   tell. Never a number, an item id, a
    trace or the promotion agent's prose.
 3. `— PROMOTED <date>` on the winner's experiment record.
 
@@ -720,6 +951,141 @@ lineage there is no screen — measure the parent.
 A screen-out is not a verdict. It is recorded as unmeasured attribution, and
 the analyst is told to read it that way.
 
+### 7.3 Thin evidence
+
+The loop makes no decision that turns on one or two items
+(`kiln_harness_tuner.thin_evidence`). Each row carries two counts that code
+computes from the paired items: `n_differing`, the items whose result
+differs between the two sides (the flips of a pass/fail score, the non-zero
+differences of a rating), and `n_room`, the items on which the baseline side
+is not at the best value. A row on which fewer than `MIN_DIFFERING_ITEMS`
+(3) items differ shows no win and no loss, whatever its p or its interval
+says.
+
+The minimum rests on the noise of a small eval. One run config, measured
+twice on the same items, does not give the same results twice. The stop
+rules' default flip rate is 0.10 (`GUARD_NOISE_DEFAULT`): on an eval of 16
+to 24 items, one or two items change with no change to the agent. So one or
+two items that differ is what no change looks like, and 3 is the smallest
+count that is not. It is a floor, not a test. Above it, the rules that were
+there before decide.
+
+Where code applies it:
+
+- **The train rule** (`success_by_rule`). A gain on the primary target
+  counts only on a row with at least 3 items that differ. A row that went
+  down beyond doubt counts only with 3 or more. When the primary target
+  shows no win and no loss, and no other reason refuses the arm, the
+  verdict is unverified: `successful` is false, the record ends
+  `— UNVERIFIED` (not `— REFUTED`), and code adds a `verdict: unverified: …`
+  line with the counts. A target with no gain and fewer than 3 items with
+  room is unverified too: it could not show a gain. A thin gain beside a
+  score of the same target that fell on 3 or more items is "no gain", not
+  unverified. When the analyzer vetoes for a reason of its own (a
+  regression, holes, a dominated merge), the record stays `— REFUTED`. An
+  arm unverified on train is not a successful verdict, so it is not a merge
+  ingredient. One exception, on train only: an arm that fixes every item with room and breaks none keeps its
+  ticket to the val gate, as the analysis skill says for an eval at its
+  ceiling.
+- **The val gate under quality.** A candidate whose targeted rows show no
+  win and no loss is unverified (`gate_unverified`). The single-candidate
+  rule returns no winner with the reason. With two or more candidates, the
+  unverified ones are not handed to `promote_best`. When none is left, code
+  decides "no winner" and no agent is dispatched. When the agent still
+  names an unverified rc as the winner, code refuses it, as it refuses a
+  holed winner. The rejection line says "unverified at val": not a loss,
+  also when another candidate won. A row with fewer than 3 items that
+  differ is never a regression or a win "beyond doubt" in the gate's rules.
+- **Speed and cost.** On train and at the gate, a candidate that is
+  clearly faster or cheaper, and whose quality refusal rests on fewer than
+  3 items that differ over every row, is unverified
+  (`speed_quality_unverified`). It is still not promoted.
+- **A null result** ("no gain") needs no items that differ. It needs
+  chances: at least 3 items with room. A row with fewer cannot show a gain,
+  so it cannot show the absence of one.
+
+A row with no counts (stored before the fields existed) is never thin: the
+rule does not guess.
+### 7.4 The spread of labels, for a classifier
+
+[`label_spread.py`](../src/kiln_harness_tuner/label_spread.py). A classifier
+can give one class to most inputs. A pass rate shows that items fail, not
+that the failures have one shape. So, for a classifier task, code counts the
+labels that a run config gave on the train items, and puts them beside the
+labels that the same items expect. Code only: it reads the project on disk
+and stored train rows, so it starts no job and costs nothing.
+
+**Which task is a classifier.** Code decides from the task's output schema
+(`output_json_schema` of the task record on disk). A label field is a
+top-level property whose schema is a closed set of two or more values: an
+`enum`, a `boolean`, a `const`, an `anyOf` or `oneOf` of those, or a local
+`$ref` to one. The shape is not clear, and the check does not run, for a
+task with no output schema (a free-text answer can be a label, but code
+cannot know the set), for a closed set below the top level, and for a list
+of labels. Nothing is guessed: `label_spread_note` says why. Dataset task
+runs (the items of a V1 eval) have no `reference`, so they are not counted,
+and the note says so.
+
+**Which field holds the label.** A closed-set field is compared only when
+the train references hold its expected value, because a spread with nothing
+beside it says nothing: a correct classifier on data where one class is
+common also gives one class to most inputs. Code pairs a field with a key
+of the eval inputs' `reference`, first by name (the key and the field have
+the same name once words such as `expected` and `label` are removed), else
+by values (the one key whose every train value is in the field's closed
+set). A yes-or-no field pairs by values only when it is the only
+closed-set field, because a two-value set fits too many keys by chance. A
+field that pairs with no key, or with more than one, is left out and named
+in the note, and so is a field paired by values. Each paired field gets its own row.
+
+**Train only.** An expected label on val or test is held-out knowledge. The
+expected labels are read only for the eval inputs of the run's train set
+(`train_set.json`, section 6), and the given labels only from stored
+`split=train` rows whose item is in that set. So the rows go to agents
+before the gate. A test holds this: a val item changes no count.
+
+**The numbers** (`LabelSpread`), over the items that have both an expected
+label and a stored output: the count of each class, expected and given;
+`predicted_outside`, the outputs with no value of the closed set;
+`top_label`, the class given most often; and `collapse_fraction`, which is
+(given count of `top_label` − expected count) / (items that expect another
+class), and 0 when that is below 0. It is the net share of the other
+classes' items that got `top_label`: 0 when the class takes no items of
+other classes, 1 when every item got it. `p_value` is the exact two-sided
+McNemar test on the items where the expected class and the given class
+disagree about `top_label`. It is None when the items moved into
+`top_label` do not outnumber the items moved out of it.
+
+**When it is called a collapse.** `collapsed` is true when
+`collapse_fraction` is at least `COLLAPSE_FRACTION` (0.5) and `p_value` is
+below `SIGNIFICANCE_ALPHA`. The limit rests on the definition of the
+failure, not on a measurement: "one class to most inputs". At 0.5 or
+above, `top_label` always has at least half of all the items, whatever the
+expected spread is. The measure is a share of
+the other classes' items, so one limit holds for two classes and for
+twenty, and for a common class and a rare one. The p-value keeps a set of a
+few items from the flag: a full collapse needs six items of other classes.
+`collapsed` is a data flag, like `significant`. No code decision reads it.
+
+**Where the rows go.**
+
+- The planner: `BatchPlanInput.label_spreads` and `label_spread_note`, for
+  the present baseline, recomputed every wave from the stored train rows
+  that the planning step reads anyway.
+- The analyzer: `AnalysisBundle.label_spreads`, one row for the candidate
+  and one for its parent, on the evals of the table.
+- The wave log: a `label_spread` event for each read (`rc`, `role`,
+  `collapsed`, `spreads`, `note`), and the `label_spreads` of each
+  `arm_results` event. A collapsed row prints one terminal line, one time
+  for each run config.
+- The report: the `## Label spread (code-computed)` section (section 11).
+
+The check is advisory. A project that cannot be read, or an error in the
+check, gives no row and a note or a `label_spread_failed` event, never a
+lost wave or a failed item. The playbook
+`classifier-collapses-to-one-class` of the knowledge skill says what to try
+on a collapsed row.
+
 ## 8. Memory
 
 [`memory.py`](../src/kiln_harness_tuner/memory.py) owns **when** a record is written;
@@ -739,7 +1105,8 @@ kind, so an issue writer handed an experiment id refuses with `RecordKindError`
 Writers, one function per write: open an experiment, record the run config it
 built, record the verdict, mark it failed, promote the baseline, record the val
 stats, stamp promoted / held / rejected, mark an issue fixed / regressed /
-won't-fix, link an eval, record an open question, record a smell.
+won't-fix, link an eval, record an open question, record a smell, record
+an owner question and its answer.
 
 **Smell issues** (`record_smell`, section 18) are written by code from the
 baseline reviewer's findings. Each is an issue with the tags `issue`, `p1`,
@@ -747,7 +1114,42 @@ baseline reviewer's findings. Each is an issue with the tags `issue`, `p1`,
 config it was found in), and with no eval binding. An open issue of the
 same smell and run config is not written again. `find_smell_issues` reads
 them back in any state: one is enough to show that the run config was
-reviewed.
+reviewed. `close_smell` closes the smell issue of an earlier baseline that
+the present baseline no longer shows (section 18.6): the `FIXED:` prefix,
+and one line that code composes, `- no longer shown on baseline <rc>
+(<date>): <basis>`. It writes nothing on an issue that is closed already.
+
+**Defect records** (`DefectRecord`, `RecordKind.EXTERNAL_DEFECT`) name a
+defect outside the harness: a tool that returns wrong data, stale data, a
+quota. No change to the run config can fix one, so it is not an issue, and
+no experiment is planned on it. A record is a task-scope memory with the
+one tag `external_defect`, the overview `FIX ELSEWHERE: <source> (<kind>):
+<what was seen>`, and `key: value` content lines: `source`, `defect`
+(`broken_tool`, `stale_data`, `quota` or `other`), `seen`, `checked` (how
+it was told from a harness problem), `items` (the train items whose traces
+show it), `blocked items` (the items among them that no harness change can
+make pass), `evals`, `run configs`, `issues`, `harness` (what a harness
+change can still do) and `recorded` (the role, the run, the date). Its one
+writer is the gateway operation `record_external_defect`, which the planner
+and the analyzer have. The operation accepts train item ids only, takes
+the evals from the train set, checks that each issue id is an issue record,
+and adds a report to the open record of the same source and kind instead of
+a second record: the ids are joined, the first `seen` text stays, and the
+later `seen` text becomes one `- ` line (the newest three are kept).
+`memory_create` refuses the tag and `memory_update` refuses such a record,
+so every record has the format that code reads back, and no agent resolves
+one. Two sessions that record the same defect at the same moment can write
+two records; the report then shows both. The owner resolves a record after
+the fix: `RESOLVED:` at the start of its overview (in any case), or a
+delete. A record keeps at most 30 item ids, the blocked ones first. `MemoryWriter.open_external_defects` reads
+the open records for the planner's input, for the defect guard (section
+3.2) and for the report (section 11). A failure card
+(`get_failure_cards`) names the open records that list its item
+(`defect_ids`, `blocked_by_defect`); that read is advisory. The baseline reviewer records none:
+it writes nothing and does not diagnose a failed item. It can name the
+smell `tools-on-a-live-server`, and the playbook
+`a-defect-outside-the-harness` tells the planner and the analyzer how to
+confirm a defect before they record it.
 
 Both caps are enforced by the API and clamped client-side before any write:
 `OVERVIEW_MAX_CHARS` and `CONTENT_MAX_CHARS` in `memory_schema.py`. The clamps
@@ -772,6 +1174,20 @@ it would be refused. Four rules keep the state readable:
 - An experiment append keeps every line code reads back
   (`EXPERIMENT_HEAD_KEYS`, the gate notes) and drops other lines, oldest
   first.
+- The verdict clamp (`_fit_verdict_content`) also keeps every head line,
+  the `next:` line, and the exact lines code added (`measurement:`, the
+  `verdict: unverified: …` line of section 7.3, the latency and cost
+  lines). It keeps the analyzer's other lines from the top
+  (its opening and its numbers table), so its interpretation prose drops
+  first. When the protected lines alone are over the cap, the code lines
+  lose their protection. Code adds lines after the analyzer's content: the `measurement:` line,
+  the `verdict:` line (the train rule reads only the measured rows, so code
+  applies it before the analysis), the latency and cost lines, and each carried line the analyzer did not
+  re-cite. So the analyzer gets the room that is left, as
+  `AnalysisInput.content_budget` (`memory.verdict_room`). A content over
+  that room gets up to `SHORTEN_TURNS` (2) turns in the same session, which
+  ask for a shorter content and take only the new `memory_content` from the
+  reply. The clamp is the last step.
 - No suffix is a verdict only in the verdict's shape (`EXP <id>: …`). An
   overview still in the opening's shape (`EXP <id> (…`) with no suffix reads
   `UNKNOWN`. `UNKNOWN` takes the forward moves of `RUNNING` and is not
@@ -783,10 +1199,46 @@ it would be refused. Four rules keep the state readable:
   (`items._experiment_write`). So are a refused tripwire stamp and a refused
   winner stamp. Section 10 has the policy.
 
+**Rejected ideas and the three-failures rule.** An idea is "the same idea"
+when code can count it: the arm's lever (its `technique`, lower case) plus
+the technique document of the knowledge skill that the plan applies
+(`FixWork.technique_id`), or, for a plan or a record from before that
+field, each document that its hypothesis names (`techniques/<id>.md`),
+sorted (`memory_schema.idea_key`). `FixOpening`
+writes it on an `idea:` line, and `record_verdict` carries the line over
+the analyzer's content (`CARRIED_KEYS`). A record from before the line
+existed gets the key from its lever alone: a verdict replaces the
+opening, so most older records have lost their hypothesis line.
+`MemoryWriter.rejected_ideas` reads every experiment record of the task,
+so the count covers every run on the task. A failure is an arm that ended
+`REFUTED` or `NOT LANDED` (`IDEA_FAILURE_STATES`): a train measurement
+that says the arm did not fix its issue. A `DEAD END` is not counted: most
+are a fault of the build (a generality leak, a judge copy, a missing
+reference) or a lever that did not apply. An infra failure, an abandoned
+arm and a capped arm are not results. Failures are
+counted by run config, so an arm that measures an existing run config
+again counts once with the arm that built it. A verdict is a win. An idea
+with `IDEA_DROP_FAILURES` (3) failures on an issue and no win is dropped,
+and code writes its record once (`sync_dropped_ideas`): a task-scope
+`dead_end` with the tag `dropped_idea`, the overview `DROPPED IDEA: <idea>
+on issue <id> — failed <n> times (<arms>)` and the content `DroppedIdea`.
+The record keeps the drop when the experiment records are gone. A later
+win on the issue lifts it: code stamps the record ` — LIFTED <MM-DD>` with
+a `lifted:` line (one `idea_lifted` event), and a lifted record keeps
+nothing. The key does not read the meaning of a
+hypothesis: two different prompt changes that name no technique document
+are one idea. That is the conservative choice: it drops an idea sooner,
+and the planner can still plan an arm on it, with a reason.
+
 Agents do their own discovery writes — `lesson`, `dead_end`, a new `issue` —
 through the gateway's `memory_create` / `memory_update`, in the two scopes
-only. Lifecycle writes are code's alone by contract: the gateway enforces
-the two scopes and refuses the `val` tag, and does not check the record kind.
+only. Lifecycle writes are code's alone by contract: the memory operations
+enforce the two scopes, refuse the `val`, `baseline` and `external_defect`
+tags, and refuse any update of the `baseline` record. They do not check any
+other record kind.
+An agent cannot go around this guard with Kiln's own memory tools: the
+gateway refuses them in a code tool allowlist and in a new run config
+(section 12, "No tool that reaches Kiln's own state").
 
 ## 9. The promotion gate
 
@@ -804,14 +1256,19 @@ successful on train.
    prompt shares a run of 8 words with a judge prompt, an eval config, a
    spec or an eval description — a run the baseline's prompt and the task's
    instructions do not contain — or names an eval (10 characters or more)
-   verbatim is made ineligible. (b) A median output length on val more than
+   verbatim is made ineligible. The template of the candidate's input
+   transform is read the same way, with the baseline's template exempt
+   too. (b) A median output length on val more than
    2× the baseline's either way, or changed top-level JSON keys, and (c) a
    kind of write action in the candidate's val traces the baseline's never
-   show are `integrity_flags`: a flagged winner goes to the promotion agent
+   show, and (e) a tool with a write name behind a sub-agent that the
+   baseline does not attach (section 20.7), are `integrity_flags`: a flagged winner goes to the promotion agent
    even under the code rule, and is promoted only when the rationale answers
    the flags in an `Integrity:` line. (d) A candidate whose prompt text
+   or input transform
    differs from the baseline's gets one `integrity_review` session
-   (no tools, no MCP server, read-only, input = the two prompts
+   (no tools, no MCP server, read-only, input = the two prompts, the two
+   templates when they differ,
    and the evals' criteria, never item data) that looks for PARAPHRASED
    criteria and eval-specific gaming; its findings are `review: …` flags,
    never a block, and a failed review is itself a flag.
@@ -842,30 +1299,99 @@ successful on train.
    and the experiment record is train-readable, so nothing derived from val
    may reach them. The block path carries the findings of check (a) alone
    (`CandidateValTable.copy_findings`): the copied phrase and the eval
-   object, read from the prompt and the eval definitions. The (b)
+   object, read from the prompt or the input transform and the eval
+   definitions. The (b)
    output-shape flags, the (c) write-action flags, the `integrity_review`
    findings and every val number are computed from val traces. They go to
    the wave log, the val summary and the promotion agent, and never to `BatchPlanInput.gate_blocks` or to the record.
 3. **The decision.** Under quality, with one candidate, a code rule
    (`decide_single_candidate`) decides. When it cannot decide, or its winner
    carries integrity flags, one `promote_best` session decides. With two or
-   more candidates, one `promote_best` dispatch ranks them. Under speed and
+   more candidates, one `promote_best` dispatch ranks them. A candidate
+   whose targeted val rows rest on fewer than 3 items that differ is not
+   ranked (section 7.3). Under speed and
    cost, `decide_speed_gate` decides in code whatever the number of
    candidates (section 16), and a winner with integrity flags goes to
    `promote_best`. `--gate-agent always` dispatches the agent every time.
+   **Then the tie step — code** (`_settle_tie`,
+   [`tie.py`](../src/kiln_harness_tuner/tie.py)). Under quality only, when
+   the decision has no winner and no `blocked_on`: a candidate whose plan
+   and build named the same technique document (`FixWork.technique_id`,
+   `RcBuildResult.technique_id`) that says
+   `Keep it.` in `If it does not move the evals` is tested for a tie. Code
+   reads the document from the knowledge skill of the package; the
+   document must be `active` and name the experiment's lever. The test:
+   a whole, clean val table with no integrity flag; no row down
+   significantly; no row down by more net items than the noise that
+   `--noise-check` measured on its score (zero without a noise check);
+   pooled net items, weighted by priority, at zero or above; then, for the
+   candidates that pass, one paired drive pass on a val sample
+   (`_speed_val_pass`), where cost and latency must not be clearly worse
+   and have a median ratio of at most 1.03. The winner (the highest pooled
+   net, then the cheapest, then the fastest) gets a decision with
+   `grounds: "design"`. No agent can set `grounds`. A run makes at most
+   `tie.MAX_TIE_PROMOTIONS` (1) such promotions. On the train side, such an
+   arm runs without the `futility` and `residual` stop rules, and its
+   train rule is "not worse" (`tie.train_verdict`). A merge never has a
+   stance. The spec is `specs/projects/tie-promotion/`.
 4. **The apply — code, strict order.** The `baseline` record first, then the
    `val` stats record, then the issue writes (fixed, from the winner's
    *train-side* result; regressed, from the decision's flags), then the
    winner's `— PROMOTED` stamp, then one `— REJECTED AT VAL` stamp per
-   candidate passed over, with its reason line. With no winner, the
-   rejection stamps and their reason lines are the only writes: no issue
-   record changes, because the baseline did not change.
+   candidate passed over on complete val evidence, with its reason line.
+   With no winner, the rejection stamps and their reason lines are the only
+   writes: no issue record changes, because the baseline did not change. A
+   promotion on a tie writes no `FIXED:`: val confirmed no fix.
 
 Every candidate's table carries `errors` — every hole in its val assembly — and
 `ineligible`. A candidate whose fill failed on either side, or whose coverage
 fell below `--coverage-floor`, cannot win, and the orchestrator blocks it
 regardless of what the agent decided. Without that field, a failed fill would
 drop an eval in silence, and the rationale could still say "no regressions".
+
+A candidate with holes is not judged, so it is not rejected either. The
+holes are the fill and coverage holes of the val assembly, and under speed
+and cost a paired pass that is missing or `incomplete` (`_val_holes`). A
+quote block is a verdict, not a hole. Such a candidate gets no stamp and no
+reason line: a `promotion_blocked` event ("val evidence incomplete — stays
+pooled") and the wave's `pooled` list in RunStatus say so, and it stays
+pooled for a later wave. Every path of the gate emits this event, the
+single-candidate rule included. When `promote_best` picks a holed
+candidate, the gate also refuses it as a winner (`promotion_blocked`
+without `pooled`).
+
+Code does not refuse a resubmission of a pooled rc (`existing_rc_id`), so
+an rc whose val pass fails each time could come back in every wave. At its
+second holed gate of one run (`HOLED_GATE_LIMIT`), code stamps each of its
+records from those gates `— REJECTED AT VAL` with the reason "val
+incomplete again". The gates need not be consecutive. At each later
+counted gate, code stamps each record that is not stamped yet, so a write
+that failed is written again. An rc with a failed write stays in the
+wave's `pooled` list. The bound stamps before the decision, so also in a
+wave with no decision. The wave's `rejected_incomplete` list in RunStatus
+names these rcs.
+
+Which gates count against a candidate:
+
+- A speed or cost hole (a paired pass that is missing or `incomplete`) is
+  never put on a side. It always counts against the candidate.
+- A hole in the eval fills is put on a side, per eval. A failed candidate
+  fill, a failed comparison or a candidate-side coverage under the floor is
+  the candidate's. A cached candidate fill has no job total of its own, so
+  its coverage is read against the baseline's job total when the baseline
+  has one. A failed baseline fill or a baseline-side coverage under the
+  floor is the baseline's. A pair hole (no paired items, a paired coverage
+  under the floor) is the baseline's only when the baseline side of that
+  eval is under the floor and the candidate side is not. Else it counts as
+  the candidate's.
+- A gate where every hole of the candidate is the baseline's does not
+  count, while the baseline is under its own limit. Code counts the gates
+  where the baseline side had a hole, per baseline rc
+  (`Ctx.baseline_holed_gates`). At the `HOLED_GATE_LIMIT`-th such gate, code emits `baseline_val_holes`
+  once, and the wave's `baseline_val_holes` in RunStatus names the
+  baseline rc. From that gate on, the baseline-side holes count against
+  the candidates too. Without this limit, a baseline whose val fill fails
+  each time would pool every candidate at every gate until the run ends.
 
 **There is no rollback, deliberately.** The ordering is the recovery design:
 the baseline record is the authoritative pointer and is written first, so any
@@ -894,8 +1420,11 @@ resubmit them unchanged once the question is answered.
 | the report writer hard-failing | the report still ships, rendered by code from `RunStatus` |
 | a smell detector raising | that detector is skipped (`smell_detector_failed`); the others run. A run config that cannot be read skips them all (`smell_detection_skipped`) |
 | the baseline reviewer failing, timing out or turned off | the run goes on with the code detections. The event `baseline_review_skipped` gives the reason, and the report states it |
+| the owner questions step raising, or a write of its records failing | the run goes on (`owner_questions_skipped`, `owner_question_write_failed`, `owner_answer_write_failed`). A question that was not written still reaches this run's planner; a later run does not find it |
+| no answer from the owner (no display that can ask, `--no-interaction`, Esc, the wait over, the app closed) | each question takes its default option. The record stays `OPEN: `, the planner gets it in `open_owner_questions`, and the report lists it |
 | the knowledge skill unreadable at run time | detections and findings are kept unchecked (`knowledge_unreadable`); a finding whose id does not fit a memory tag is dropped |
 | a smell id that is not a smell document | the detection or the finding is dropped (`smell_unknown`) |
+| the earlier smell issues unreadable, or a close write failing | every issue of the failed read stays open (`smell_issue_check_skipped`); a failed write keeps that one issue open, and `smell_issues_checked` names it with the reason |
 
 **The tripwire.** More than half a wave's items ending `failed_infra` with the
 same error class marks the wave aborted, notes the incomplete experiment
@@ -952,10 +1481,14 @@ way.
   `reports/kiln-harness-tuner-<run_id>.md`, then appends a code-computed spend appendix.
   A format-critical file is never written by an agent. Code also appends,
   when they have content, the speed table, the Detectability appendix, and
-  two tables from `report.py`. "Why each candidate stopped" has one row per
+  three tables from `report.py`. "Why each candidate stopped" has one row per
   arm and merge item: the stop rule or outcome in one plain sentence
   (`STOP_REASONS`, with the raw code for a code it does not know), and the
-  items judged of the items planned per eval. "Screened candidates:
+  items judged of the items planned per eval. "Graded predictions and the
+  fix check" has one row per arm that code graded (section 4, step 5): its
+  target items fixed, its at-risk items broken, the passing items that
+  broke against the noise rate, the breaks the plan did not predict, and
+  `ok` or `FLAG`. "Screened candidates:
   trade-offs" has one row per screening candidate of the run
   (`RunStatus.screen_results`, folded from the `screening_round` events): the
   baseline passes it lost and the failures it fixed, its cost and latency
@@ -975,14 +1508,55 @@ way.
   issues and the ones setup found with no eval binding. The
   section tells the owner to create each eval in the Kiln app, with a link
   to the Kiln docs on evals.
+  "## Fix elsewhere: defects outside the harness (code-computed)"
+  (`render_fix_elsewhere_appendix`) is there when the task has an open
+  defect record (section 8), from this run or from an earlier one. For
+  each record it gives the tool or the source and the kind of defect, what
+  was seen, how it was checked, the train items that show it with their
+  evals, the items that cannot pass until it is fixed, the run configs, the
+  issues that it explains, what a harness change can still do, each later
+  report of it, who recorded it and in which run, the memory id, and what
+  the defect guard did in this run (`RunStatus.defect_guard_actions`,
+  folded from the `defect_guard` events). It ends with how the owner
+  resolves a record. The records are read from memory when the report is
+  written (`RunStatus.external_defects`), on both report paths; the
+  fallback report reads once, without the retry ladder. When the read
+  fails, the rows are the one-line summaries of the records that agents
+  wrote in this run (`RunStatus.recorded_defects`, folded from the
+  `memory_written` events). The section does not depend on the report
+  agent: the agent gets the same records and only points at it.
   "## Design review" (`render_smells_appendix`) is there when a baseline of the
   run had a detection or a finding, or a review that was not done. For
   each baseline it gives the review's status line, the detections table
   (the fact, the reference and its source, and the reviewer's reading of
   it) and the findings table (the evidence, where, the confidence, and the
-  id of the `smell` issue code wrote). It is folded from the
+  id of the `smell` issue code wrote), and then the smell issues of
+  earlier baselines that code closed on this baseline (the issue, the
+  smell, the baseline it was found in, who decided, the basis, and the
+  reviewer's note). It is folded from the
   `smell_detections` and `baseline_review` events (`RunStatus.detections_by_rc`,
   `RunStatus.baseline_reviews`), and the fallback report has it too.
+  "## Questions for the owner (code-computed)"
+  (`render_owner_questions_appendix`) is there
+  when the run had an owner question (section 18.7): each question, why it
+  is asked, its options with the default marked, and the owner's answer or
+  the default the run took, with the id of its memory record. It is folded
+  from the last `owner_questions` event (`RunStatus.owner_questions`).
+  "## RAG configs (code-computed)" (`render_rag_appendix`) is there when
+  the run created a RAG config: each one with its tool id, its parts in
+  one line, the run configs that attach it and its state against the
+  final baseline. It is folded from the `rag_configs` event that the run
+  end writes (`RunStatus.rag_configs`).
+  "## Label spread (code-computed)" (`render_label_spread_appendix`) is there
+  on a classifier task (section 7.4). For each baseline of the run, and for each candidate
+  with a collapsed row, it gives one line (collapsed or not, onto which
+  class, the collapse fraction, the limit and the p-value) and a table of
+  each class with its expected count and its given count. Train only. It
+  is folded from the `label_spread` events
+  (`RunStatus.label_spreads_by_rc`), and the fallback report has it too.
+  "## Sub-agents (code-computed)" (`render_sub_agents_appendix`) is there when the run
+  created a sub-agent. It is folded from the `sub_agents` event
+  (`RunStatus.sub_agents`; section 20.6).
 - **The transcripts.** The dispatcher copies every agent session's
   transcript into `traces/` (Claude's and Codex's session files, OpenCode's
   `opencode export`), through a redactor that blanks known credential
@@ -1068,6 +1642,12 @@ reads a list: it takes the last `"type": "result"` event.
    `read` path of their permission profile, and OpenCode as a `read` and
    `external_directory` allow; their other roles cannot read it.
 
+   One part of the trace folder is denied to one of these roles. The
+   baseline reviewer must not read an expected output, and the
+   `_expected/` folder holds them. Each agent CLI denies that folder to the
+   roles in `NO_EXPECTED_ROLES` (`dispatch.run_fence.denied_trace_reads`;
+   section 18.5 has the rule of each CLI).
+
    What an agent needs from the project reaches it another way: train
    items for a probe arrive in its input (`ProbeInput.train_inputs`,
    read from disk by code), usage numbers come from the results API on train,
@@ -1129,12 +1709,57 @@ reads a list: it takes the last `"type": "result"` event.
      item and takes the input from the item, never from the agent — on a
      multi-turn or OpenEnv task as a one-item TRAIN eval job (section 16); an eval
      job runs split `train` on the eval's train items; memory writes stay in
-     the two scopes, and the `val` tag is code's. A new eval
+     the two scopes, and the `val` and `baseline` tags are code's. A defect
+     record (`record_external_defect`, section 8) names train items only, in
+     code's format. A new eval
      (`create_eval`) gets splits the gateway assigns; its val and test
      items are never readable back. There is no operation that changes
      settings or providers, and no operation for deletes, split edits or
      held-out items. The model operations read the run's model catalogue
-     snapshot (section 17.1).
+     snapshot (section 17.1). `create_sub_agent` makes a second task in
+     the project, with its run config and its tool (section 20.1).
+   - **No tool that reaches Kiln's own state.** Kiln's memory tools
+     (`kiln_tool::memory::<operation>`) read and write the memory store
+     that holds the `baseline` and `val` records. A Kiln API tool
+     (`kiln_tool::call_kiln_api`, or an MCP tool named `call_kiln_api`)
+     reaches every endpoint. With one of them, an agent could go around
+     the memory operations: move the baseline pointer with no val gate, or
+     read the `val` record. So `create_code_tool` and `test_code_tool`
+     refuse an allowlist that has one of these tools, or a tool that
+     reaches one at any depth. A code tool reaches what its stored
+     allowlist reaches. A Kiln task tool (`kiln_task::<id>`) reaches what
+     the tools of its run config reach, because the called task's agent
+     can call them. `create_run_config` refuses
+     the same tools, with one exception: a tool that the baseline run
+     config already has may stay. The subject agent can use Kiln memory by
+     design, and a candidate must be able to keep what its baseline has.
+     The gateway reads the baseline run config from the `rc_<id>` tag of
+     the `baseline` record. With no such record, it refuses all of these
+     tools. A code tool runs the agent's own code, so the baseline
+     exception does not apply to an allowlist.
+   - **A candidate keeps what it does not know.** The field-by-field
+     projection means that an agent does not see a run-config property
+     that the tuner does not know, so a run config copied from the view
+     would drop it. `create_run_config` copies each such property from the
+     parent that `provenance.derived_from_ids` names (the first id that is
+     a run config of the task), when the request leaves it out, and its
+     answer names them (`carried_properties`;
+     [`rc_inherit.py`](../src/kiln_harness_tuner/rc_inherit.py)). A
+     property that the tuner sets itself (`RC_PROP_KEYS`) is not carried:
+     a request that leaves one out leaves it out on purpose. Five
+     properties that a newer Kiln adds are shown in the view and are not
+     levers yet (`rc_inherit.FROZEN_KEYS`: `max_output_tokens`, `seed`,
+     `frequency_penalty`, `presence_penalty`, `openrouter_routing`): a
+     candidate keeps the parent's value, and one that changes it is
+     refused. A candidate on another model or provider may unset one
+     (`null`). `openrouter_routing` applies only while the candidate stays
+     on OpenRouter, and is removed from a candidate on another provider.
+     On OpenRouter a candidate may not drop `zero_data_retention` when the
+     parent has it, and may add it. A request whose provenance names no
+     run config of the task is refused: the carry needs the parent. The
+     code forks of a screening round copy the parent's whole properties
+     and run the same checks (`rc_inherit.check_fork`). A probe may not
+     override a frozen property.
    - **Traces in files, and a cap on every answer**
      ([`gateway/trace_files.py`](../src/kiln_harness_tuner/gateway/trace_files.py)).
      Claude Code does not give an agent an MCP answer over about 25,000
@@ -1158,7 +1783,10 @@ reads a list: it takes the last `"type": "result"` event.
          _stats.json, _stats.md        per item: turns, tool calls by tool,
                                        tool errors, tool-result sizes,
                                        tokens (per turn when the trace has
-                                       them), cost
+                                       them), cost; in the JSON also the
+                                       largest count of one same call, the
+                                       largest count of tool steps in one
+                                       turn, and the skills opened
          _stats/<eval_id>/<item_id>.json   one item's statistics
        task_runs/<task_run_id>.md      get_task_run, run_task
        _expected/<item_id>.json        a reference too large for an answer
@@ -1178,14 +1806,44 @@ reads a list: it takes the last `"type": "result"` event.
      No answer is over `ANSWER_MAX_CHARS` (40,000 characters). JSON runs at
      3 to 4 characters a token and can fall to about 2 when it is dense or
      escaped; 40,000 characters is then still under 20,000 tokens.
-     `get_train_results` and `get_train_expected` answer in pages
-     (`offset`, `limit`, `next_offset`), and a page also ends at the cap.
+     `get_train_results`, `get_train_expected` and `get_failure_cards`
+     answer in pages (`offset`, `limit`, `next_offset`), and a page also
+     ends at the cap.
      `get_train_expected` clips a reference at 12,000 characters and writes
      the whole of it to `_expected/`. Any other answer over the cap is
      returned as its first piece and a continuation; the role's
      `get_answer_part` operation returns the next pieces from the copy the
      gateway process keeps, so a write is never run twice to read its
      answer.
+
+   **Failure cards** (`get_failure_cards`,
+   [`gateway/failure_cards.py`](../src/kiln_harness_tuner/gateway/failure_cards.py))
+   give the planner, the builder and the analyzer one card for each train
+   item that a run config fails on an eval, so that no reader plans from a
+   score alone. Code makes the input, the output, the expected output (the
+   item's `reference`), the judge's reason and a matching success: a train
+   item that the same run config passes on the same eval, chosen by the
+   same expected output, then shared tags that not every item has, then
+   the closest input by word overlap. An item fails when a score with a
+   direction is under half of its range; a row with no such score is
+   `unscored`. Replicate rows of one item fold into the mean of their
+   scores, as in the measurement engine, and a skipped row is not a score.
+   A reader that read another run config's trace (the analyzer, on the
+   parent) names it in the note's `run_config_id`; code keeps it only when
+   it is the candidate, its parent or the baseline. A reader makes the other two parts, the step that lost the
+   item and the kind of failure: the analyzer returns
+   `ExperimentResult.failure_notes` for the candidate, and the planner
+   returns `BatchPlan.failure_notes` for the baseline. Code appends them
+   to `runs/<run_id>/failure_notes.jsonl`
+   ([`failure_notes.py`](../src/kiln_harness_tuner/failure_notes.py)),
+   which no agent reads, and the gateway joins a note to a card by eval
+   and item: a note read on the same run config first, else the newest
+   note on another one, which the card names. The gateway builds a card
+   only for a train item, so a note on any other item reaches no one. Each
+   text on a card is its first part (600 characters for the input and the
+   output), so ten cards fit in one answer; `clipped` names the texts that
+   are cut, and the trace file has the rest. The baseline reviewer does
+   not get the operation: a card holds the expected output.
 
    Val access exists only as `get_val_summary`, the gate's code-assembled
    tables (`runs/<run_id>/val_summary.json`), for the promotion agent and
@@ -1260,32 +1918,53 @@ src/kiln_harness_tuner/
   reconcile.py      the spend ledger checked against this run's records
   objective.py      the quality, speed and cost objectives
   levers.py         the check that a declared lever took effect
+  input_transform.py  the input transform lever: its shape, its template
+                    text, and the check that it was applied
+  output_modes.py   the structured-output mode: the mode of a model swap,
+                    the mode Kiln refuses, the signal that it reached the call
+  rag_lever.py      the RAG lever: the document check, the index budget,
+                    the model rule, the lever check, the run-end archive
+  sub_agents.py     sub-agents (`kiln_task::` tools): the reader, the
+                    calls in a trace, the cost guard, what a run created
   integrity.py      the reward-hacking code checks at the promotion gate
   orchestrator.py   the wave loop, the promotion gate, the tripwire, the
                     janitor, the budget
   items.py          one plan item from planned to measured
   generality.py     the leak check between the build and the measurement
+  predictions.py    the graded prediction and the fix check after an arm's
+                    train measurement
   reference_check.py  the check for skill and tool names a build leaves
                     dangling
   judge_copy.py     the eval-text copy check at the same point, and the
                     eval-text reader the gate shares with it
-  prompt_text.py    the prompt and skill text a run config gives the
-                    model, read by code
+  prompt_text.py    the prompt, input transform and skill text a run
+                    config gives the model, read by code
   measure.py        the one measurement engine: queue, chunks, stop rules
   job_drives.py     drives through one-item eval jobs, for multi-turn and
                     OpenEnv tasks
   stop_rules.py     the engine's stop rules and their tests
+  tie.py            promotion on a tie: the technique's phrase, the
+                    "not worse" test, the train rule of a keep arm
   estimate.py       the stratified estimate of a candidate's net change
   viability.py      screening rounds (N candidates through the engine)
   analysis.py       eval jobs, the cache, paired statistics, the bundle
   probes.py         code-answered probes and the reconnaissance battery
   setup.py          baseline seeding, the eval ↔ issue sync, the split audit
   detectability.py  the pre-run check: the floor, the refusal
+  label_spread.py   for a classifier: the labels given beside the labels
+                    expected, on train, and the collapse flag
   noise.py          the opt-in run-to-run noise check
+  repeats.py        the `repeat` item: a run config measured again
   quarantine.py     the start-up split check: held-out ids, stored results
   latency.py        per-item latency, the paired comparison, the drive pass
   model_policy.py   the (provider, model) policy and its checks
+  restrictions.py   the restrictions the owner states at the start: their
+                    rules for the model policy, and the tool lock
+  failure_notes.py  the readers' notes on failing train items, for the
+                    failure cards
   memory.py         when a record is written
+  owner_questions.py  the questions to the owner: the step, the record's
+                    text, what the planner gets
   memory_schema.py  what a record says
   schemas.py        every agent input and output, and RunStatus
   status.py, ui.py, wave_log.py, memory_feed.py, report.py, logbook.py   observability
@@ -1381,7 +2060,12 @@ generated block with the files; `test_knowledge_checks.py` builds a small
 tree with one deliberate violation for each rule and asserts that exactly
 that rule is reported; `test_backlog.py` holds `specs/backlog.md` to its
 format. `test_smells.py` and `test_baseline_review.py` cover the detectors
-and the review step against the fake dispatcher and the fake Kiln.
+and the review step against the fake dispatcher and the fake Kiln, and
+`test_smell_issue_closing.py` covers the step that closes the smell issues
+of earlier baselines.
+`test_external_defects.py` covers the defect record's format, the gateway
+operation that writes it, the defect guard on a plan, and the report's
+"Fix elsewhere" section.
 
 **The packaging smoke test** (`tests/packaging/smoke_installed_wheel.py`)
 runs in CI, not under pytest, because the suite runs from the checkout and
@@ -1450,7 +2134,8 @@ no verdict. The spread (p75 − p25) is reported beside both arms.
 `POST …/tasks/{t}/run`. That endpoint runs one input once: it starts no
 OpenEnv episode and no simulated user. So `EvalJobDriver.needed` sends a
 drive through an eval job when the task's `turn_mode` is `multiturn`, when
-a run config of the drive lists an OpenEnv tool (`kiln_tool::openenv::…`), or
+a run config of the drive lists an OpenEnv tool (`kiln_tool::openenv::…`),
+or attaches a sub-agent that lists one (section 20.1), or
 when an input has an `openenv_reset`. The route covers the three drive paths:
 `timed_drives` (the baseline timing, the timing chunks, the val gate's
 pass), the code probes (`probes.drive_set`), and the gateway's `run_task`.
@@ -1517,7 +2202,12 @@ stored rows and re-drives nothing.
   item, its stratum and its block). First the items the planner named
   (`target_items`). Then the DISCRIMINATING block: up to `DISC_FAILS` (8)
   items the parent fails on the targeted evals and up to `DISC_GUARDS` (4)
-  it passes, round-robin across the evals. Then the REMAINDER: per eval the
+  it passes, round-robin across the evals. An item fails when its value is
+  on the bad side of the pass line of its score type (`analysis.pass_line`):
+  0.5 for pass_fail and pass_fail_critical, 3 for five_star. A value on the
+  line passes. So a plain fail (0) under pass_fail_critical is a fail. The
+  engine uses the same line for the parent's pass, the candidate's pass,
+  fragility and `trial` landed. Then the REMAINDER: per eval the
   rest of the train split, the parent's failures, passes and unscored items
   interleaved in proportion (`_interleave`), round-robin across the evals.
   The universe is the eval's train split on disk plus any train row the
@@ -1769,7 +2459,8 @@ a parent — are screened by code, not by agents. A plan with `screen` set
 `looks`) runs `run_screening_round`
 ([`viability.py`](../src/kiln_harness_tuner/viability.py)): code forks each
 candidate's run config (policy-checked; a thinking level must be one the
-provider lists), then puts every candidate through the engine on ONE queue
+provider lists; the output mode by the rules below, "The output mode"),
+then puts every candidate through the engine on ONE queue
 drawn from the baseline's own results, cut at `SCREEN_ROUND1_PER_EVAL` (3)
 items per eval in round 1, doubling each round (`mode: "hard_cases"`: the
 discriminating block only). Items outside `target_evals` are never driven
@@ -1792,7 +2483,14 @@ not applied when neither moved; unverified when no drive shows reasoning
 and fewer than 2 paired items carry token counts. A model or provider
 switch is not applied when a drive records another model or provider than
 the run config names (in `output.source`, the usage or a trace message),
-and unverified when no drive records one. Not applied stops the candidate
+and unverified when no drive records one. An output mode that differs from
+the parent's has its own signal (below, "The output mode"). A new
+sub-agent is applied when a drive's trace shows a call of its tool, and not
+applied when three or more drives have a trace and none calls it (section
+20.5). The input transform is not checked here, because this check does
+not know the arm's technique: the item path checks it (section 4). Not
+applied
+stops the candidate
 as `lever not applied: …` (event `lever_not_applied`) before anything more
 is paid for it; unverified is logged (`lever_unverified`) and shown on the
 candidate's line, and the candidate goes on. The same check runs on an
@@ -1816,9 +2514,69 @@ the same engine, and its screening rows are reused. Under speed and cost
 the run opens with one round: the baseline's model at every lower thinking
 level its provider offers (`initial_screen_request`). A probe check may not
 name a variant key (`SCREEN_ONLY_OVERRIDES`, refused by the schema); probes
-answer mechanism questions only, and nothing times a probe. A DATA question
+answer mechanism questions only, and nothing times a probe. Neither a
+screen candidate nor a probe check may override `input_transform`
+(`BUILD_ONLY_OVERRIDES`, refused by the schema): its template is authored
+text, so only a build session changes it. A DATA question
 is a `check` with `source: "stored"`: code counts over the parent's stored
 train rows, with no fork and no drive.
+
+**The output mode.** `structured_output_mode` tells Kiln how to ask the
+model for output that matches the task's output schema. Kiln uses it only
+on a task with an output schema. One module holds what code does with it
+([`output_modes.py`](../src/kiln_harness_tuner/output_modes.py)), and the
+screens, the gateway, the model preflight and the lever check call it.
+
+- **The mode of a model swap** (`swap_mode`). A mode is chosen for one
+  model and provider. A run config that moves to another pair and names no
+  mode takes Kiln's default for the new pair, from `GET
+  /api/available_models`. It keeps the parent's mode when the list gives
+  no default, or the legacy `default` or `unknown`. When the mode would
+  send the schema as a tool and the run config attaches a tool or a skill,
+  it takes `json_instruction_and_object` (`TOOLS_FALLBACK`). A screening
+  candidate gets this mode in `_make_candidate_rc` (event `output_mode`,
+  status `set_on_swap`). A builder's run config gets it when
+  `create_run_config` receives no `structured_output_mode`; the parent is
+  the run config that `provenance.derived_from_ids` names, and with the
+  parent's own model and provider the mode is the parent's. The model
+  preflight makes its test call on another model in the same mode. A mode
+  that a candidate or a builder names is kept: an experiment can test the
+  mode on the new model. `create_run_config` then answers with a note
+  (`RunConfigView.notes`) when a swap names the parent's mode and the new
+  pair has another one.
+- **The mode that cannot run** (`refusal`). A value that is not one of
+  Kiln's nine modes. On a task with an output schema, a mode that sends
+  the schema as a tool (`function_calling`, `function_calling_weak`, and
+  `default` outside Ollama and Docker Model Runner) on a run config that
+  attaches a tool or a skill: Kiln's adapter raises at the final call of
+  every run. `create_run_config` refuses both. A screening candidate that
+  names such a mode is a dead end before any drive, and so is a candidate
+  that changes only the mode on a task with no output schema.
+- **The signal that the mode reached the call** (`mode_evidence`,
+  `mode_signal`), read by `lever_verdict` on the timing drives when the
+  mode differs from the parent's. A Kiln trace holds messages, not request
+  parameters, so the proof depends on the mode. For the two
+  `function_calling` modes it is a call of the tool `task_response` in the
+  trace. For `json_instructions` and `json_instruction_and_object` it is
+  Kiln's format block in the system message. `json_schema`, `json_mode`
+  and `json_custom_instructions` leave no mark in the trace: the nearest
+  proof is the mode that Kiln's adapter copies to
+  `output.source.properties.structured_output_mode` of the saved run, with
+  no mark of another mode. That record shows that Kiln read the mode. It
+  does not show that the provider obeyed it. Only a contradiction is not
+  applied: a drive that records another mode, or a `task_response` call in
+  a mode that offers no such tool. A missing mark is unverified, and so is
+  every mode on a task with no output schema. Each check writes one
+  `output_mode` event: `status` (`applied`, `not_applied`, `unverified`),
+  `proof` (`trace`, `record`, `none`) and a line.
+- **The setup probe of valid JSON** (`recon_items`, `r0-6`) runs on every
+  task with an output schema, whatever the baseline's mode is: Kiln checks
+  each output against the schema in every mode. It does not run on a task
+  with no output schema.
+
+Kiln's model list gives one default mode for a pair, and no list of the
+modes that the pair supports. So code does not refuse a mode because a
+pair does not support it. One failed call shows that.
 
 **Litter.** At every wave end `archive_probe_run_configs` moves every
 `PROBE …` run config out of the project to
@@ -1955,15 +2713,28 @@ choice.
 
 It is enforced at every place a run config comes into being or is used:
 
-- **the gateway**, on `create_run_config` and `run_task`: the config's
-  (provider, model) pair must pass; a non-`kiln_agent` config is refused.
+- **the gateway**, on `create_run_config`, `create_sub_agent` and
+  `run_task`: the config's (provider, model) pair must pass, and so must
+  the pair of each sub-agent that it attaches (section 20.2); a
+  non-`kiln_agent` config is refused. `create_run_config` also holds the rules of the input transform: the
+  value is null or a Jinja template that Kiln compiles, and a new template
+  is refused on a multi-turn task. A new template is also rendered on
+  every train input, with the engine of the installed `kiln-ai` library,
+  and one that fails on an input is refused. `validate_input_transform`
+  runs Kiln's compile check and the same render with no run config made,
+  and returns the rendered text of one train item.
   The gateway reads the policy from `runs/<run_id>/model_policy.json`, a
   copy no agent can write; an unreadable copy refuses every model;
 - **the analyzer's `rc_guard`**, awaited before every eval job and every
   trial, so a run config that exists by any other route is never measured
   (`ModelPolicyRefused`, the item fails);
 - **the gate**, which drops a refused candidate before the val pass;
-- **code probes**, which never fork or drive a refused model.
+- **code probes**, which never fork or drive a refused model;
+- **the gateway, on `create_rag_config`**: the extractor, embedding and
+  reranker models of a new RAG config must pass, because the documents
+  and every search query are sent to them. A pair that a RAG config of the
+  project used in the same role before the run is allowed, unless a deny
+  rule matches it (section 19).
 
 The model preflight (section 3.1, step 9) checks the allowed models at
 start-up. A model it flags is left out of `allowed_models`, is not
@@ -1975,7 +2746,9 @@ The baseline chain is exempt from the measurement checks: it is the
 operator's starting point, and every promotion after it is checked. A
 baseline outside the policy is named once at start-up
 (`baseline_outside_policy`). Judges are not subject to the policy: an eval
-config names its model under different keys, and evals are frozen. The
+config names its model under different keys, and evals are frozen. A
+restriction on providers or on data retention is the exception: the start
+refuses a baseline or a judge on a refused provider (section 17.2). The
 planner receives the policy and `allowed_models` — the server's
 `GET /api/available_models`, filtered by it.
 
@@ -2078,8 +2851,65 @@ config can set a thinking level) are two different facts. A field that is
 Kiln's own advice has a `kiln_` prefix (`kiln_featured_rank`,
 `kiln_suggested_for`). An entry's `provider_model_id` is the provider's
 own id, and `default_structured_output_mode` is Kiln's suggested default
-mode for the pair. Kiln's `reasoning_capable` (its flag for `<think>`
+mode for the pair (Kiln's file lists no other mode that the pair
+supports). Kiln's `reasoning_capable` (its flag for `<think>`
 tags) and `supports_doc_extraction` are not carried: a run uses neither.
+
+### 17.2 The restrictions stated at the start
+
+Some limits are known only because the owner states them. Each one is a
+flag, and the guided start asks for them in one question, after the Models
+question ([`onboarding/restrictions.py`](../src/kiln_harness_tuner/onboarding/restrictions.py)).
+[`restrictions.py`](../src/kiln_harness_tuner/restrictions.py) turns each
+answer into a check in code. A restriction that only text asks for is not a
+restriction.
+
+| Restriction | Flag | Where code enforces it | What code cannot check |
+|---|---|---|---|
+| Providers | `--providers` | The model policy. The start refuses a baseline, a judge or a simulated user on another provider (`route_problem`). | The account of the agent CLI, through which the tuner's own agents read the train items. A tool that sends data on: a Kiln task tool on its own run config, or a remote MCP tool. |
+| Model origin, by weights | `--model-weights` | The model policy, from the catalogue's `open_weights`, which comes from models.dev: without models.dev the start stops. | A model that the catalogue has no fact for. It is refused. |
+| Model origin, by family | `--exclude-model-families` | The model policy, from the catalogue's `family`. | The country or the company of a model: the catalogue has neither. A model with no family is refused. |
+| Data retention | `--zero-data-retention` | The model policy refuses the routes in `NO_ZERO_RETENTION` (OpenRouter: the tuner does not yet set or check `openrouter_routing.zero_data_retention` on a run config). The start refuses a baseline, a judge or a simulated user on such a route. | The retention terms of every other provider. The account of the agent CLI. |
+| Tools that must not change | `--lock-tool` | The tool lock: the gateway's `create_run_config`, `create_code_tool`, `archive_code_tool`, `archive_skill` and `run_train_eval`, and `policy_refusal` before a run config is measured or promoted. | The text that the prompt or a skill gives about the tool. |
+
+**The model restrictions are part of the model policy.** `cli.restricted_policy`
+turns them into `model_policy.Restriction` records, with the run's catalogue
+snapshot, and writes them into `runs/<run_id>/model_policy.json` under
+`restrictions`. A restriction is a statement in words and its own `allow`
+and `deny` rules. The policy checks the restrictions before its own rules:
+a pair must pass every one, and an exception does not pass one. So every
+check of this section enforces them, with no other code path. A policy file
+gets them added. `--models any` becomes a policy that allows every pair, so
+that the restrictions decide. Under `--models keep`,
+`pin_baseline_model` adds them to the policy of the baseline's pair. Until
+the pin, the copy in the run directory holds the restrictions alone. When a
+restriction refuses the baseline's own model there, the start stops: no
+candidate could be built. An origin restriction with no catalogue
+(`--no-model-catalog`, or a failed fetch) is a start-up error, and so is a
+family that the catalogue does not have.
+
+**The judges.** The restrictions on providers and on data retention also
+cover a judge, because a judge reads the task's data
+(`ModelPolicy.route_refusal`). The start refuses a judge that exists, and the
+eval-building operations refuse a new one: `create_eval_config` and
+`test_judge`. `run_train_eval` refuses a run config on a refused provider.
+The origin restrictions do not cover a judge: they are about the models
+that the task may move to.
+
+**The tool lock** is `runs/<run_id>/restrictions.json`, which each gateway
+process reads (`restrictions.load_tool_lock`). `lock_baseline_tools` writes
+it at start-up with the tools the baseline attaches, and stops the start
+when a locked tool is not among them. A candidate breaks the lock when its
+run config does not list a locked tool id (it drops or replaces the tool),
+or when it attaches a code tool whose `tool_allowlist` names a locked tool
+(it wraps the tool). A code tool that the baseline attached at the start is
+not a new wrapper. A skill is attached as a tool, so the lock covers a
+skill too. A lock file that cannot be read refuses every candidate.
+
+**The planner reads them.** Its input has `restrictions` (each one in
+words), `restriction_limits` (what code cannot check) and `locked_tools`,
+and `model_policy.restrictions` repeats the statements on models. The
+`restrictions` event of the wave log records the same.
 
 ## 18. The knowledge system and smell detection
 
@@ -2103,7 +2933,7 @@ matter, and its directory gives its type:
 
 | Type | Directory | What it is |
 |---|---|---|
-| Lever | `references/levers/` | One thing in a harness that the tuner can change, and how: the gateway operations, the rules of the object, the limits. Never when or why. Its id is the short name that the planner writes in an experiment's `technique` field (`prompt`, `skill`, `tool_config`, `new_tool`, `params`, `output_mode`, `model`). |
+| Lever | `references/levers/` | One thing in a harness that the tuner can change, and how: the gateway operations, the rules of the object, the limits. Never when or why. Its id is the short name that the planner writes in an experiment's `technique` field (`prompt`, `skill`, `tool_config`, `new_tool`, `params`, `output_mode`, `input_transform`, `model`, `rag`). |
 | Technique | `references/techniques/` | One optimisation: when to use it and when not, its alternatives, how, a cheap check that it took effect, its cost, what to do when it does not move an eval, priors and confidence. It names the levers it uses. |
 | Playbook | `references/playbooks/` | How to solve one problem or reach one goal, as an ordered list of techniques, each with its condition. Its kind is `goal`, `order`, `failure`, `eval` or `design`. |
 | Smell | `references/smells/` | An issue in the design of the agent, true whether an eval passes or fails: how to recognise it, how to confirm it, who can detect it, and at least one remedy. |
@@ -2173,14 +3003,35 @@ agents do not read it.
 [`smells/`](../src/kiln_harness_tuner/smells/). A detector is a small pure
 function over `DetectorInputs` (the run config's properties, its prompt,
 skill and code-tool texts, the definition of each attached tool, the
-baseline's model with its release date from the model catalogue, and the
-date the run started) that returns `Detection`s. One detector belongs to
-one smell, and the smell document names it. A new detector is one file in
-`smells/detectors/` and one
-entry in `DETECTORS`. A detector that reads stored train trace stats sets
-`reads_traces`; no detector does yet, so the detectors read only the run
+baseline's model with its release date and its context window from the
+model catalogue, the date the run started, and the trace stats of the
+baseline's stored train runs) that returns `Detection`s. One detector
+belongs to one smell, and the smell document names it. A new detector is
+one file in `smells/detectors/` and one entry in `DETECTORS`.
+
+A detector reads one of two things. A harness detector reads the run
 config, its texts, its tool definitions and the catalogue snapshot
-(`ctx.model_catalog`, section 17.1), and spend nothing.
+(`ctx.model_catalog`, section 17.1); its detections have the scope
+`harness`. A trace detector sets `reads_traces` and reads
+`DetectorInputs.trace_stats`: one `gateway.trace_files.trace_stats` dict
+for each stored train run of the baseline on each active eval, with its
+eval id and its item id. Its detections have the scope `train`. The facts
+of `large_tool_result`, `repeated_call` and `run_near_limit` name the train
+item and the eval of the largest case; the facts of `unused_tool` and
+`unused_skill` name the tools or skills and the count of train items. Both kinds
+spend nothing.
+
+**Where the train runs come from.** They are the baseline's train
+measurement: the setup step measures the first baseline on train before
+wave 1 (section 2), and a promoted baseline was measured on train as a
+candidate. `run_detectors` reads those stored rows through
+`Analyzer.stored_results(…, "train")`, the read that refuses a held-out
+row. It makes no drive and no judge call, and it reads no val row. A
+promoted baseline can have part of its train rows, because the stop rules
+can end a candidate's measurement early: the detectors read what is
+stored. A baseline with no stored train run with a trace gives an empty
+list, and each trace detector is then silent and blind. An eval whose
+train rows cannot be read gives none.
 
 | Detector | Smell | Fires when |
 |---|---|---|
@@ -2188,17 +3039,41 @@ config, its texts, its tool definitions and the catalogue snapshot
 | `long_tool_description` | `very-long-tool-description` | a tool's description is over `LONG_TOOL_DESCRIPTION_CHARS` (4,096) |
 | `long_skill_description` | `very-long-skill-description` | a skill's description is over `LONG_SKILL_DESCRIPTION_CHARS` (1,024) |
 | `many_tools` | `too-many-tools` | the run config attaches more than `MANY_TOOLS` (40) tools, skills not counted |
+| `many_skills` | `too-many-skills` | the run config attaches more than `MANY_SKILLS` (20) skills; the fact also gives the total length of their descriptions when the skills can be read |
 | `old_model` | `old-model` | the baseline's model was released more than `OLD_MODEL_MONTHS` (8) calendar months before the run started; silent when the catalogue has no release date for it, for example a fine-tune |
+| `small_skill` | `skill-too-small-to-earn-its-place` | the body of an attached skill is under `SMALL_SKILL_BODY_CHARS` (400 characters), and the skill has no reference file and no text asset |
+| `large_tool_result` | `tool-results-flood-the-context` | one tool result in a stored train run is over `LARGE_TOOL_RESULT_CHARS` (50,000 characters); one detection for each tool |
+| `repeated_call` | `repeated-identical-calls` | one stored train run makes the same call (the same tool, the same arguments) `REPEATED_CALL_COUNT` (5) times or more, in a row or not; one detection for each tool |
+| `run_near_limit` | `runs-close-to-a-limit` | one turn of a stored train run has `NEAR_LIMIT_PERCENT` (80%) or more of Kiln's limit on tool steps (`KILN_TOOL_STEPS_PER_TURN`, 100; a step is one model call that asks for tools, so parallel calls count once); or one model call reads 80% or more of the model's context window, when the catalogue has the window and the trace has the usage of each call |
+| `unused_tool` | `unnecessary-tools` | an attached tool whose definition could be read is called in no stored train run, and those runs cover `UNUSED_MIN_RUNS` (30) train items or more; one detection that names the tools |
+| `unused_skill` | `skill-never-opened` | an attached skill is opened in no stored train run, with the same count of train items; one detection that names the skills |
+
+The last five are the trace detectors. `run_near_limit` reports the runs
+that came close to a limit, not the runs that a limit stopped: Kiln ends
+such a run with an error and stores no trace for it, so no trace count
+shows it.
 
 The thresholds are in `smells/thresholds.py`, each with its source. No
 measured optimum is known for any of them, so each is a default that can
 change. A detection states a fact with its numbers, the reference it was
 compared with and the source of that reference. It states no verdict.
 
-`run_detectors` reads the run config once and runs each detector in its own
+`run_detectors` reads the run config once, and the stored train rows once
+when a registered detector reads traces. It runs each detector in its own
 `try`. A detector that raises, or returns something that is not a
 detection, is skipped. A detection whose smell is not a smell document is
 dropped. It never raises, apart from `ProviderQuotaError`.
+
+A detector that returns nothing does not always show that its smell is
+absent. `Detector.blind` is true when the inputs lack what the detector
+reads: a prompt or a skill that could not be read, a tool definition that
+could not be read (`DetectorInputs.unread_tools`), a model with no release
+date. A trace detector is blind when the baseline has no stored train run
+(`smells.traces.no_traces`). `unused_tool` and `unused_skill` are also
+blind under `UNUSED_MIN_RUNS` train items, and `run_near_limit` when it
+cannot read the context window (no window in the catalogue, or no usage of
+each call in the traces). `ctx.sure_detectors` holds, for the present baseline, the detectors
+that ran with no error and were not blind. Section 18.6 reads it.
 
 ### 18.5 The baseline reviewer
 
@@ -2210,10 +3085,25 @@ traces: up to `REVIEW_ITEMS_PER_EVAL` (4) items per active eval and
 `REVIEW_MAX_ITEMS` (20) in all, in the order of the train set. It names the
 smells it finds and says whether each detection holds. It reads train only,
 writes nothing, and does not diagnose a failed eval item. It has no
-`get_train_expected` and no `get_task_run`. Its trace-folder read rule also
-lets it read the `_expected/` files that the `get_train_expected` calls of
-other roles write there. Its skill forbids them; no settings rule denies
-them.
+`get_train_expected` and no `get_task_run`. The `get_train_expected` calls
+of other roles write `_expected/` files in the trace folder, which the
+reviewer reads. The dispatcher denies it that one folder, for each agent
+CLI (`dispatch.run_fence.denied_trace_reads`, for the roles in
+`gateway.ops.NO_EXPECTED_ROLES`):
+
+- Claude Code: a `Read(…/_expected/**)` deny rule in
+  `settings.baseline_review.json`, which beats the allow of the trace
+  folder for Read, Grep and Glob (a permission deny beats every allow).
+  The role gets no Bash: `claude_cli.DEFAULT_ALLOWED_TOOLS` leaves it out,
+  and a bare `Bash` deny rule removes the tool. So the fence does not
+  depend on how the OS sandbox orders `allowRead` and `denyRead`. A
+  sandbox `denyRead` of the folder is there too.
+- Codex: a `"deny"` entry for the folder in the permission profile. Codex
+  applies the entry of the deeper path.
+- OpenCode: a `deny` pattern for the folder in the `read` and
+  `external_directory` rules, after the allow of the trace folder.
+
+Its skill also tells it not to open them.
 
 Code checks each finding's smell id against the smell documents, merges
 two findings of one smell, keeps at most `REVIEW_MAX_FINDINGS` (15), and
@@ -2237,3 +3127,497 @@ gives "Design review skipped: <reason>." or "Design review failed:
 A resumed run reviews a baseline again when its first review wrote no
 issue (it found no smell, or every write failed), because the check for an
 earlier review reads the smell issues in memory.
+
+### 18.6 Closing the smell issues of earlier baselines
+
+A smell issue names the run config it was found in. After a promotion that
+run config is no longer the baseline, and no eval measures a smell, so no
+promotion result can close the issue. `close_earlier_smell_issues`
+(`smells/run.py`) does it, in the same step, after the detectors and the
+review of the new baseline.
+
+**Which issues.** The smell issues that are not closed, and whose
+`audited_rc_<rc>` tag names a baseline that the present one replaced: a
+run config of the baseline record's lineage, other than the present one.
+An issue of any other run config is not read. With no earlier baseline in
+the lineage, memory is not read.
+
+**What "no longer shows" means.** `earlier_issue_verdict` decides each
+issue. Each doubt keeps the issue open.
+
+| The smell | The baseline no longer shows it when | Who decides |
+|---|---|---|
+| only code detects it (`detected_by: code`) | each detector of the smell is in `ctx.sure_detectors`, and none fires on the new baseline | code alone, with or without a review |
+| an agent detects it (`detected_by` has `agent`) | the review of the new baseline is `done`, and its `SmellIssueCheck` for this issue has `shows: false`; when the smell also has a detector, that detector is sure and does not fire | the reviewer, on its second reading |
+
+For both kinds, a finding of the same smell in the review of the new
+baseline keeps the earlier issue open. Two readings of one issue that
+disagree count as "could not tell".
+
+The reviewer gets the issues that need a reader in
+`BaselineReviewInput.earlier_issues`, at most `REVIEW_MAX_EARLIER_ISSUES`
+(15): the id, the smell, the earlier run config and the text of the issue.
+The issues of the newest earlier baseline come first. An issue whose
+detector fires on the new baseline is not in the list: the detection shows
+that the smell is still there. An issue whose detector could not tell is
+not in the list: no reading can close it. A reading of an issue that was
+not in the list is dropped, so an issue past the limit stays open until a
+later review reads it. An issue stays open when the review is
+off, skipped or failed, when the reading is `true`, `null` or missing, when
+a detector could not tell, and when the smell documents cannot be read.
+
+**Who writes.** Code writes every closure (`memory.close_smell`,
+section 8). The reviewer has no write. The line on the issue holds code's
+own basis, for example "the detector `many_tools` did not fire" or "the
+design review read the issue again and did not see the smell". The
+reviewer's note stays in the report.
+
+**What a run shows.** The event `smell_issues_checked` names each closed
+issue and each kept issue with its reason. `BaselineReview.closed_issues`
+holds the closures, in every status. The display line of the review ends
+with "N earlier smell issue(s) closed." The report's `## Design review`
+section lists them (section 11).
+
+A smell that the new baseline still shows keeps its earlier issue open,
+and the review writes a new issue for the new baseline. The planner reads
+the `audited_rc_` tag to know which one is about the present baseline.
+
+### 18.7 The questions to the owner
+
+Some findings need a decision that only the owner of the agent can make:
+which of two conflicting requirements wins (the smell
+`conflicting-requirements`), or whether a behaviour that the texts leave
+open is wanted. The tuner does not choose for the owner, and an eval does
+not choose either: an answer is the owner's policy.
+
+**Who writes a question.** The baseline reviewer, in
+`BaselineReviewResult.owner_questions`: the question, why it is asked (the
+two passages and where), the smell it comes from, two to four options each
+with what the tuner does under it, and `default`, the index of the
+conservative option (the one that changes least, usually "leave both texts
+as they are"). No option is labelled "Other": the display adds it. The
+reviewer gets the questions that memory holds for the task
+(`known_owner_questions`) and does not ask one again.
+
+**The record.** Code writes each new question as a task-scope `constraint`
+record with the tag `owner_question` (`MemoryWriter.record_owner_question`).
+Its overview is `OPEN: <question>` until the owner answers, then
+`<question> → <answer>`. Its content starts with the five lines of every
+open unknown (`question`, `default`, `gates`, `source`, `re-ask when`),
+then `answer`, `answer kind` and `answered` when answered, and a `record`
+line with the question as JSON, which code reads back. An answer is
+written on the same record (`record_owner_answer`). The owner can also
+answer in Kiln: remove `OPEN: ` and add an `answer:` line. No agent writes
+or changes such a record: the gateway refuses the tag `owner_question` on
+`memory_create` and `memory_update`, as it refuses `val` and `baseline`,
+because each planner reads an answer as the owner's own guidance.
+
+**The step** (`settle_owner_questions`, after the review, once for each
+baseline). It reads every owner question of the task, adds the review's new
+ones (at most `OWNER_QUESTIONS_MAX`, 5, from one review; a question that
+memory already holds is not doubled), and asks the open ones when all of
+these hold: it is wave 1, it is not a wrap-up wave, and the run has a
+display that can ask (`Ctx.ask_owner`). At most `OWNER_QUESTIONS_MAX`
+questions are asked, and the run waits at most `OWNER_ANSWER_WAIT_SECS`
+(10 minutes), on the run's clock. A question of a later review is recorded
+and not asked: the owner can be away by then. The `owner_questions` event
+carries the decisions (`OwnerQuestionsStatus`) and one line:
+"Questions for the owner: 1 answered; 1 with no answer (the owner left the
+questions for later); the run takes the default of each."
+
+**Who can ask.** Only the terminal app, and only without
+`--no-interaction`. `tui.owner.AppOwnerAsker` puts one `owner_ask` request
+on the app's queue, and the app opens the owner questions dialog over the
+run screen (`tui/screens/owner.py`): one question at a time, its options
+with the default marked and the cursor on it, and "Other", which opens a
+text input. Enter chooses. Esc leaves this question and the next ones for
+later. The wait ends by itself when the time is over, when the run is
+stopped, and when the app closes (`AppOwnerAsker.close`); the dialog then
+goes away. A plain run (`--no-progress` alone included, no terminal, CI)
+asks nothing: each question is recorded as open.
+
+**What the planner gets.** `BatchPlanInput.owner_answers`: each answer,
+with the effect of the chosen option, or the owner's own words.
+`BatchPlanInput.open_owner_questions`: each question with no answer, and
+its default. The planner's skill treats an answer as owner guidance, with
+the weight of `guidance`, and plans nothing that settles an open question
+another way.
+
+**A rerun on the same task** reads the same records. An answered question
+is never asked again, and every planner of the rerun gets its answer. An
+open one is asked again by the next run that can ask.
+
+The report's `## Questions for the owner (code-computed)` section (section
+11) lists each
+question with its answer or the default that the run took, and says how to
+answer a question that is still open.
+
+## 19. The RAG lever
+
+A RAG config indexes the project's documents and gives the agent the
+search tool `kiln_tool::rag::<id>`. The build agent creates one with the
+gateway operation `create_rag_config`, and attaches its tool on a new run
+config. The code is [`rag_lever.py`](../src/kiln_harness_tuner/rag_lever.py)
+and `Gateway.create_rag_config`. The decisions are in
+[the project record](../specs/projects/rag-lever/project_overview.md).
+
+**What the build agent creates.** A chunker config, an embedding config, a
+vector store config (the search type), a reranker config and the RAG
+config. It reuses an extractor config of the project, and it starts no
+extraction. `list_rag_parts` lists the parts and the models it can use.
+
+**The order of `create_rag_config`.** Every check runs before the first
+write:
+
+1. the run's limit: at most `MAX_CREATED_PER_RUN` (6) RAG configs, counted
+   in the run's registry `gateway_created.jsonl`;
+2. each part that the request names exists; each new model is one that
+   Kiln offers (`/api/available_embedding_models`,
+   `/api/available_reranker_models`);
+3. the model rule (section 17) on the extractor, embedding and reranker
+   models, and on the embedding model of a semantic chunker;
+4. each document to index has an extraction for the extractor config;
+5. the index budget: the bytes of extracted text that the index sends to
+   the embedding model, at most `INDEX_MAX_BYTES` (20,000,000, about five
+   million tokens). A document that already has embeddings for the same
+   extractor, chunker and embedding config is not counted. A semantic
+   chunker counts twice;
+6. the document check: no document to index holds the whole input of an
+   eval item of the task, in any split. The check reads at most
+   `SCAN_MAX_BYTES` (80,000,000) of text, and refuses past it. A finding
+   names documents, never items.
+
+Then the new parts, the RAG config (each in the registry the moment it
+exists), and the index: `GET …/rag_configs/{id}/run`, read to its end, at
+most `INDEX_WAIT_TIMEOUT_SECS` (600), bounded with `asyncio.wait_for` because each streamed line restarts the client's read timeout. The answer gives the index state from
+`POST …/rag_configs/progress`. `index_rag_config` runs the index again;
+Kiln skips every step that a document went through.
+
+**The rules on a run config.** `create_run_config` and `run_task` refuse a
+RAG tool that is not a RAG config of the project, whose documents hold an
+eval item's input (the same check, once per gateway process for each
+config), or that the run created and whose index is not complete.
+`rag_search` refuses a config whose documents hold an eval item's input.
+`archive_rag_config` refuses a config that a run config attaches. A screen candidate and a probe
+check cannot attach a RAG tool. The loop's checks on an arm are in
+section 4.
+
+**Cost.** Kiln reports no cost for an embedding call or a reranker call.
+So the index, and the query embedding and the reranker call of each
+search, are in no cost figure and not in `--budget-usd`. The latency of a
+run is the time of its model calls, so it leaves out the time of a search.
+So under `--objective speed` or `cost`, an arm that adds or replaces a RAG
+tool ends before its measurement, a dead end with the reason "cost and
+latency not measured" (`rag_lever.NOT_MEASURED`, events `not_measured` and
+`rag`, status `not_measured`). It cannot win on cost or speed. Under
+`--objective quality` it is measured, and its rows and its bundle carry no
+cost and no latency, with the same line on the record. An arm that keeps
+its parent's RAG tools is measured: the searches are left out of both
+arms.
+
+This is one rule with the sub-agent lever (`unmeasured.py`): a lever whose
+work a run's usage leaves out ends an arm that adds or replaces it before
+any spend, when the objective decides on a metric it leaves out, and the
+wording is "<metrics> not measured: <why>" for both. A sub-agent leaves out
+the latency always, and the cost only on a run that does not hold the
+sub-agent's spend, so it ends an arm under speed only (section 20.4). What
+stays separate: the per-run cost test of a sub-agent, and the lower bound
+of a baseline that calls one.
+
+**A broken search.** None of the lever's dead ends is about a search that
+fails: a search call that returns an error is still a call, so the lever
+check says "applied", and the arm is measured. A search of a RAG config
+that existed before the run, which fails in the same way on several items,
+is a defect outside the harness that the planner or the analyzer records
+(the report's "Fix elsewhere" section, above). A failing config that the run created is a
+fault of its build: the lever document tells the planner to make another
+config, not to record a defect.
+
+**The run end.** After the loop, `close_rag_configs` reads the run's
+registry, archives each RAG config of the run that no run config of the
+task attaches (`PATCH …/rag_configs/{id}`, `is_archived`), and writes one
+`rag_configs` event for the report. A config that a run config attaches is
+never archived. Nothing is deleted: Kiln has no delete for a RAG config, a
+part or an index.
+
+## 20. Sub-agents
+
+A sub-agent is another Kiln task in the subject task's project. A tool
+server of the type `kiln_task` pins that task and one of its run configs,
+and a run config of the subject task attaches it as the tool
+`kiln_task::<tool_server_id>`. Each call is one new run of the sub-agent's
+task: one turn, with no state from an earlier call. The module
+[`sub_agents.py`](../src/kiln_harness_tuner/sub_agents.py) is the one
+reader of this structure, for the gateway and for the loop's code. The
+lever document is `levers/sub_agent.md` of the knowledge skill, and the
+decisions are in
+[specs/projects/subagents](../specs/projects/subagents/project_overview.md).
+
+### 20.1 The operation
+
+`create_sub_agent` (the build agent only) makes three records with three
+calls, in this order: a new single-turn task (`POST …/tasks`), one run
+config on it (`POST …/tasks/<id>/run_configs`), and the Kiln task tool
+(`POST …/kiln_task_tool`). Every check runs before the first call. The
+gateway stays bound to the subject task: no other operation writes to the
+new task, and no operation reads its runs or its evals.
+
+- **The registry.** Each record goes in `gateway_created.jsonl` when it
+  exists, with the kinds `sub_agent_task`, `sub_agent_run_config` and
+  `sub_agent_tool`. The key carries the kind as a prefix, so it is never
+  taken for the id of a train record. A create that fails after the task
+  exists names what it left in its error.
+- **No change in place.** The tool pins its run config. A new prompt,
+  model or schema is a new sub-agent. No operation edits or deletes one,
+  because the baseline or another experiment can attach it.
+- **One level.** The run config of a created sub-agent cannot attach a
+  `kiln_task::` tool, `kiln_tool::call_kiln_api` or a `kiln_tool::memory::`
+  tool.
+- **OpenEnv tools.** A sub-agent can attach one. In an eval job, a
+  sub-agent's world calls run in the episode of the item: it reads the
+  scenario that the item reset, and its writes are in the final state
+  that a code eval reads (a live probe on Kiln API 1.2.0: 3 items,
+  concurrency 1; not tested above that). So the route of a drive reads
+  the tools of each attached sub-agent: `EvalJobDriver.needed` answers
+  yes when a run config, or a sub-agent that it attaches, lists an OpenEnv
+  tool. Such a run config is then driven as an eval job on every item,
+  like one that lists the tool itself. The same probe saw the run
+  endpoint attempt a reset with no arguments, which the world refused.
+  The route does not read a code tool's allowlist: a code tool whose
+  allowlist names an OpenEnv tool, on the subject or on a sub-agent, does
+  not force the eval-job route.
+- **Attaching.** `create_run_config` checks each `kiln_task::` id that a
+  run config of the subject attaches: it names a Kiln task tool, the tool
+  does not call the subject task, and its pinned run config exists.
+- **No evals.** A sub-agent has no eval and no dataset of its own. The
+  loop measures it on the subject's evals only.
+
+### 20.2 The model policy
+
+A sub-agent's input is the task's data, so its model is held to the model
+policy (section 17) at each place the subject's is: in the gateway, when a
+sub-agent is created and when a run config that attaches one is created or
+driven; in `policy_refusal`, before a run config is measured and at the
+gate. The check follows a sub-agent of a sub-agent, three levels down
+(`sub_agents.read_sub_agent_tree`, `orchestrator.rc_sub_agent_pairs`). A
+sub-agent that cannot be read refuses the run config: at the gate and in
+the measurement guard it is a refusal, never an error that ends the run.
+The baseline chain stays exempt. Under `--models keep`, the pinned policy
+holds the baseline's pair as an exception, and the pair of each sub-agent
+that the baseline attaches as a `sub_agent_exception`: a pair that only a
+sub-agent may use (`ModelPolicy.refusal(…, sub_agent=True)`). So a new
+sub-agent runs on one of those pairs, and the subject cannot move to its
+sub-agent's model.
+
+### 20.3 The integrity checks
+
+`prompt_text.rc_texts` reads each attached sub-agent as a bundle of files,
+like a code tool: `description` (the tool name, the tool description and
+the parameters, which the subject model reads), `prompt` (what the
+sub-agent's model is told), `output schema`, and the files of the skills
+and code tools that its run config attaches. So the exact-match pre-check,
+the generality review (`sub_agent_changes`), the judge-copy check and the
+baseline audit cover a sub-agent's text with no code of their own. A
+sub-agent is diffed against the one sub-agent it replaces; else its text
+is new in full. A prompt that Kiln builds from the sub-agent task's stored
+runs (few-shot, repairs) is never rendered: the sub-agents' text is then
+"not read", and the record says so.
+
+### 20.4 Cost and latency
+
+The tuner reads the cost and the latency of a request from the `usage` of
+a task run: `usage.cost` and `usage.total_llm_latency_ms`. It never adds a
+sub-agent's usage to a run's usage itself.
+
+**Latency.** `total_llm_latency_ms` is the time of the run's own model
+calls, not the wall-clock time of the request. The time of a sub-agent is
+never in it, on any Kiln, and Kiln stores no wall-clock time of a run. So
+the latency of a run that calls a sub-agent is never measured
+(`sub_agents.latency_measured`).
+
+**Cost.** Before Kiln-AI/Kiln#2077, the `usage` of a run sums its own
+model calls only. The sub-agent's run is a task run of the sub-agent's
+task, with its own `usage`, and Kiln saves it only when it saves the
+parent's run: the run endpoint does, an eval job does not. With that Kiln
+change, a run's `usage` holds the tokens and the cost of each sub-agent
+call, in an eval job too, and each sub-agent tool message of the trace
+(the message with `kiln_task_tool_data`) has a `usage` key. That key is
+how a reader tells the two cases, by the Kiln change's own statement. So
+the cost of a run that calls a sub-agent is measured when EVERY tool
+message that answers such a call has the key (`sub_agents.cost_measured`;
+a failed call and a code tool's call count, below), and not measured
+otherwise. The test is per run, with no version check. Kiln-AI/Kiln#2077
+was merged on 2026-11-30 (merge commit `350342a88`), and the test was
+checked against the merged code. A server from before that change still
+gives "not measured".
+
+**The guard.** A candidate must not win on a number that leaves its
+sub-agent out. A metric that is not measured is withheld, in code:
+
+- **Before any spend** (`unmeasured`, the rule that the RAG lever shares,
+  section 19). Under `--objective speed`, an arm that adds or replaces a
+  sub-agent ends as a dead end before a drive: "latency not measured: the
+  latency of a run leaves out a sub-agent's time, so an arm that adds or
+  replaces a sub-agent cannot win on speed". "Adds" includes a new code
+  tool whose allowlist reaches a sub-agent. Under `--objective cost` the
+  arm is measured: the cost of a run can hold the sub-agent's spend, and
+  the per-run test below decides.
+- **Timing drives** (`latency.timed_drives`, which the measurement engine,
+  the gate's paired pass and the baseline timing all use). A run config
+  with a drive that calls a sub-agent has no latency in the result, on any
+  item, and each item has the reason (`sub_agents.LATENCY_NOT_MEASURED`).
+  It has no cost either when the run of one such drive does not hold the
+  sub-agent's usage. One drive is enough: the items that call no sub-agent
+  are not a fair sample of the requests. A drive with no trace, of a run
+  config that attaches a sub-agent, is withheld too: it cannot show that
+  it called none. A candidate's comparison of a withheld metric has no
+  pair, so it is `incomplete` and gives no verdict.
+- **The reference is a lower bound.** The withheld values are kept
+  (`DrivePass.lower_latencies`, `.lower_costs`) and used for the
+  REFERENCE side only (`DrivePass.reference_latencies`): a baseline that
+  calls a sub-agent is cheaper and faster on paper than it is, so a
+  candidate that beats its numbers beats it. A candidate that drops the
+  baseline's sub-agent can therefore win on speed or cost. The measured
+  line says that the baseline's numbers are a lower bound.
+- **The measurement engine.** The values of a withheld candidate are
+  cleared for every chunk, and `Evidence.unmeasured` holds the reason for
+  each metric. Under `speed` the `not_better` rule stops a candidate with
+  no latency, and under `cost` one with no cost, before a judge is paid
+  for. A parent whose values are withheld only ends the check against the
+  parent.
+- **The analysis table.** The passive latency of stored eval runs is left
+  off the rows when a run of the candidate may have called a sub-agent,
+  and the passive cost when one does not hold the usage of each such call
+  (`Analyzer`). The run config is the one that the eval run names
+  (`task_run_config_id`).
+  The baseline's runs give a lower bound, as above.
+- **The agents.** A train result row whose run calls a sub-agent has no
+  latency, no cost unless the run holds the sub-agent's usage, and a
+  `usage_note`. The analyzer's input names what was not measured
+  (`measurement_notes`), and so does the experiment's record.
+- **The report.** The `## Sub-agents (code-computed)` section states the two rules.
+
+So a run config that calls a sub-agent can never win under `--objective
+speed`. Under `--objective cost` it can win only on a Kiln that writes the
+sub-agent's usage in the run (Kiln-AI/Kiln#2077 and later).
+
+**Promotion on a tie** (`tie.unmeasured_reasons`, section 9). Its "not
+worse" test needs a cost and a latency on val that hold all the work of the
+candidate. Before the paired pass, code reads the run configs of the
+baseline and the candidate. A candidate that adds or replaces a sub-agent
+(its latency is left out) or a RAG tool (its cost and latency leave out
+each search) is refused, and no drive is paid for. A candidate that keeps
+the baseline's RAG tool is not refused: both sides leave out the same
+searches. When the run configs cannot be read, the tie is refused. So a
+"Keep it." arm that adds a sub-agent or a RAG tool is never promoted on a
+tie. It is promoted only when it wins.
+
+**The owner's tool lock** (section 17). A run config that drops a locked
+tool is refused, so a locked tool cannot move out of the subject. A new
+sub-agent cannot call one either: `create_sub_agent` refuses a run config
+that attaches a locked tool or a code tool whose allowlist names one, and
+`create_run_config` and the loop's lock check
+(`orchestrator.tool_lock_refusal`) refuse a run config that attaches a new
+`kiln_task::` tool whose sub-agent does, three levels down
+(`sub_agents.sub_agent_lock_refusal`). A sub-agent that the baseline
+attached at the start is not new.
+
+**For information.** `read_sub_agent_usage` gives the usage of the
+sub-agent calls of one run: the tokens and the cost from the tool message
+when Kiln wrote them there, else from the sub-agent's saved run, and the
+latency from the saved run. It is shown on the measured line of an
+experiment ("N of M drives call a sub-agent: latency not measured, cost
+includes the sub-agent (the sub-agent's calls: median $X per request)")
+and in the answer of the gateway's `run_task` (`sub_agent_usage`). It is
+in no comparison and in no spend figure.
+
+**Timing drives for a sub-agent arm.** An arm that adds, drops or replaces
+a sub-agent gets timing drives under every objective
+(`items._changes_sub_agents`): the lever check reads their traces before a
+judge is paid for (section 20.5), and they give the information above.
+
+**Spend.** The ledger books what Kiln reports for each run. On a Kiln
+that does not write the sub-agent's usage in the run, the spend of a run
+with sub-agents is above what the ledger shows, and a spending cap does
+not count the difference.
+
+**A failed call, and a call through a code tool.** Neither leaves a tool
+message with `kiln_task_tool_data`. A failed call leaves an error message;
+a code tool's code that calls a sub-agent leaves the code tool's message.
+With Kiln-AI/Kiln#2077, each of these has a `usage` key when the
+sub-agent spent, and the run's `usage` holds that spend. On an earlier
+Kiln neither has the key, and the spend is not in the run. So the guard
+reads the run config's tools first (`sub_agents.read_sub_agent_reach`):
+the name of each attached `kiln_task::` tool, and the name of each
+attached code tool whose allowlist reaches one. A run that calls one of
+these names, or that has a tool message with a `usage` key, has no
+latency. Its cost is measured only when each tool message that answers
+such a call has a `usage` key. A failed call that spent nothing has no
+key either, so its cost is withheld too: code cannot tell it from an
+earlier Kiln. A tool that cannot be read withholds both. A run whose trace
+shows no tool call needs no read. A sub-agent error that ends the run
+(an error that Kiln retries) fails the run, and a failed drive has no
+number.
+
+### 20.5 The lever check
+
+The evidence of each drive holds the calls of each sub-agent tool in its
+trace (`levers.lever_evidence`). For a `kiln_task::` tool that the
+candidate attaches and its parent does not, `lever_verdict` gives:
+applied, with "called in N of M drives" on the measured line and a
+`lever_applied` event, when a drive calls it (a failed call counts: the
+model delegated); not applied when
+`MIN_SUB_AGENT_DRIVES` (3) or more drives have a trace and none calls it;
+unverified below that. Not applied ends the arm `dead_end` before it is
+judged, as for a thinking level. The proof of a call is the tool message
+of the parent's trace, not a saved run of the sub-agent: a drive through
+an eval job saves none. A failed call is known by the tool name that the
+model called (section 20.4).
+
+### 20.6 The end of a run
+
+`close_sub_agents` runs before the report. It reads the registry, lists
+which run configs of the subject task attach each created tool, and
+archives the tool of each sub-agent that no run config attaches
+(`POST …/tool_servers/<id>/archive`). A tool that a run config attaches is
+kept, promoted or not, so each measured run config still runs. No task is
+deleted. One `sub_agents` event carries the records, and the report's
+`## Sub-agents (code-computed)` section, rendered by code, shows each one with its tool
+id, its task, its run config, its model, the run configs that attach it,
+and its state against the final baseline.
+
+### 20.7 The write-tool flag
+
+The gate's integrity check (c) reads the tool calls of the candidate's own
+val traces (section 9). A write that a sub-agent makes is in the
+sub-agent's trace, which an eval job does not save. So a candidate could
+move a write tool into a sub-agent, and (c) would find nothing new.
+
+Check (e) closes that for what a name can show
+(`orchestrator.sub_agent_write_flags`, `integrity.sub_agent_write_findings`).
+For each sub-agent that the candidate attaches and the baseline does not,
+code reads the tools of the run config that the sub-agent's tool pins, and
+flags each one whose function name names a write. The match is the
+write-verb match of (c), so the two cannot disagree on a name. It is a
+flag, like (c): it goes on the candidate's `integrity_flags`, to the
+`integrity` line of the log and to the promotion agent, and a flagged
+winner is promoted only when the rationale answers it.
+
+The names it reads, three levels down:
+
+| Tool of the sub-agent | Name |
+|---|---|
+| An MCP tool, an OpenEnv tool, a built-in tool | The last part of its tool id. |
+| A code tool | Its `tool_function_name`, from the record on disk, and the names of the tools on its allowlist. |
+| A sub-agent of the sub-agent | Its tool name, and the names of the tools of its run config. |
+| A skill, a RAG search tool | None. They write nothing. |
+
+A code tool or a sub-agent that cannot be read gives an `unread:` flag,
+never a silent pass. A sub-agent that the baseline attaches is not new,
+and gets no flag.
+
+The limit that stays: a name match cannot prove that a tool writes, or
+that it does not. Check (c) also reads the `method` or `action` argument
+of a call, which a tool list does not have. The code of a code tool is not
+read, only its name and its allowlist. And a tool that writes under a
+neutral name is not seen, as for (c).

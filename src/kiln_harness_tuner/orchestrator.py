@@ -26,13 +26,14 @@ import math
 import shutil
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import fmean
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
+from kiln_harness_tuner import tie, unmeasured
 from kiln_harness_tuner.analysis import (
     BINARY_SCORE_TYPES,
     RATING_SCORE_TYPES,
@@ -50,6 +51,7 @@ from kiln_harness_tuner.analysis import (
     priority_weight,
     row_net_items,
     speed_quality_reasons,
+    speed_quality_unverified,
     speed_rule_text,
 )
 from kiln_harness_tuner.budget import (
@@ -67,20 +69,33 @@ from kiln_harness_tuner.dispatch.base import AgentDispatcher
 from kiln_harness_tuner.gateway.ops import VAL_SUMMARY_FILE
 from kiln_harness_tuner.gateway.trainset import compute as compute_train_set
 from kiln_harness_tuner.generality import audit_baseline
+from kiln_harness_tuner.input_transform import template_of
 from kiln_harness_tuner.integrity import (
     output_shape_findings,
     quote_findings,
     rationale_addresses,
+    sub_agent_write_findings,
+    tool_name_of_id,
     write_action_findings,
 )
 from kiln_harness_tuner.items import (
     LOOP_DISPATCH_BACKOFFS,
+    adds_sub_agent,
+    apply_defect_guard,
     call_with_retries,
     drop_eval_building_items,
     execute_plan_item,
+    store_failure_notes,
 )
+from kiln_harness_tuner.job_drives import run_config_tool_ids
 from kiln_harness_tuner.judge_copy import read_eval_texts
-from kiln_harness_tuner.kiln import KilnError
+from kiln_harness_tuner.kiln import KilnAPIError, KilnError
+from kiln_harness_tuner.label_spread import (
+    LabelSetup,
+    load_setup,
+    log_spreads,
+    run_config_spreads,
+)
 from kiln_harness_tuner.latency import (
     PairedPass,
     arm_line,
@@ -92,6 +107,7 @@ from kiln_harness_tuner.latency import (
     sample_inputs,
     single_arm,
     split_inputs,
+    task_has_output_schema,
     timed_drives,
 )
 from kiln_harness_tuner.memory import (
@@ -102,22 +118,33 @@ from kiln_harness_tuner.memory import (
 )
 from kiln_harness_tuner.memory_feed import MemoryFeed
 from kiln_harness_tuner.memory_schema import (
+    SMELL_TAG_PREFIX,
     RecordKindError,
     ValRejection,
     ValRejectionKind,
     canonical_question,
+    idea_key,
 )
 from kiln_harness_tuner.model_catalog import Catalog
 from kiln_harness_tuner.model_policy import (
     KEEP_SOURCE,
     ModelPolicy,
+    Restriction,
     allowed_models,
     keep_policy,
+    open_policy,
     run_config_pair,
+    with_restrictions,
 )
 from kiln_harness_tuner.model_preflight import flagged_reason, run_model_preflight
 from kiln_harness_tuner.noise import run_noise_check
 from kiln_harness_tuner.objective import better_word, decisive, is_efficiency
+from kiln_harness_tuner.owner_questions import (
+    OwnerAsker,
+    planner_open_questions,
+    planner_owner_answers,
+    settle_owner_questions,
+)
 from kiln_harness_tuner.probes import (
     ProbeSetupError,
     _parent_props,
@@ -125,7 +152,12 @@ from kiln_harness_tuner.probes import (
     task_run_configs,
     thinking_levels,
 )
-from kiln_harness_tuner.prompt_text import normalized, rc_prompt_text, task_instructions
+from kiln_harness_tuner.prompt_text import (
+    normalized,
+    rc_prompt_text,
+    read_code_tool,
+    task_instructions,
+)
 from kiln_harness_tuner.provider_errors import ProviderQuotaError, quota_stop_line
 from kiln_harness_tuner.quarantine import (
     QuarantineError,
@@ -136,7 +168,15 @@ from kiln_harness_tuner.quarantine import (
     task_dirs,
 )
 from kiln_harness_tuner.quarantine import eval_ids as quarantine_eval_ids
+from kiln_harness_tuner.rag_lever import added_tools as added_rag_tools
+from kiln_harness_tuner.rag_lever import close_rag_configs
 from kiln_harness_tuner.reconcile import reconcile
+from kiln_harness_tuner.restrictions import (
+    CODE_TOOL_PREFIX,
+    Restrictions,
+    ToolLock,
+    write_restrictions,
+)
 from kiln_harness_tuner.schemas import (
     PROVIDER_LANE,
     SUBSCRIPTION_LANE,
@@ -150,25 +190,32 @@ from kiln_harness_tuner.schemas import (
     ErrorInfo,
     EvalTarget,
     ExperimentItem,
+    ExternalDefect,
     FixWork,
     GateBlock,
     IntegrityReviewInput,
     ItemOutcome,
+    LabelSpread,
     LatencyComparison,
     LeverCost,
     MergeWork,
     OpenUnknown,
+    OwnerDecision,
     PerEvalResult,
     ProbeAnswer,
     PromotionDecision,
     PromotionInput,
     RegressedIssue,
+    RejectedIdea,
     ScreenResult,
+    SubAgentRecord,
     TargetBlock,
+    TieCheck,
     TrainDetectability,
     lane_for_source,
 )
 from kiln_harness_tuner.setup import (
+    SetupPreconditionError,
     _require_rows,
     eval_rows_from_response,
     measurable_evals,
@@ -178,6 +225,21 @@ from kiln_harness_tuner.smells import ensure_baseline_reviewed, planner_detectio
 from kiln_harness_tuner.snapshots import snapshot_memory
 from kiln_harness_tuner.status import item_summary, plan_headline
 from kiln_harness_tuner.stop_rules import default_stop_rules, noise_flip_rate
+from kiln_harness_tuner.sub_agents import (
+    KILN_TASK_TOOL_PREFIX,
+    MAX_USAGE_DEPTH,
+    created_sub_agents,
+    read_sub_agent,
+    sub_agent_lock_refusal,
+    sub_agent_tool_ids,
+    tool_ids_of,
+)
+from kiln_harness_tuner.thin_evidence import (
+    TargetEvidence,
+    is_thin,
+    target_evidence,
+    unverified_reason,
+)
 from kiln_harness_tuner.viability import (
     drop_settled_rescreens,
     initial_screen_request,
@@ -334,6 +396,20 @@ class Ctx:
     objective: str = "quality"
     model_policy: ModelPolicy | None = None
     keep_model: bool = False
+    # What the owner stated at the start (`restrictions.py`).
+    #   `model_restrictions`: its rules on models. A policy file and
+    #   `--models any` carry them in `model_policy` from the start;
+    #   `pin_baseline_model` adds them to the policy of `--models keep`.
+    #   `tool_lock`: the tools that must not change, with the baseline's
+    #   tools (`lock_baseline_tools`).
+    restrictions: Restrictions = field(default_factory=Restrictions)
+    model_restrictions: tuple[Restriction, ...] = ()
+    tool_lock: ToolLock = field(default_factory=ToolLock)
+    # `--models keep` on a baseline whose pair could not be read: the
+    # policy holds the restrictions alone, and the planner still gets the
+    # baseline's model alone (`_allowed_models`).
+    keep_unpinned: bool = False
+    _rc_lock_refusals: dict[str, str | None] = field(default_factory=dict)
     # `model_catalog`: the run's catalogue snapshot (`model_catalog`), as
     #   written to the run directory; None = not fetched (other unit tests).
     #   `run_started_at`: the run's start, the date the old-model detector
@@ -375,9 +451,27 @@ class Ctx:
     # Arms the residual-minibatch gate stopped this run, for the
     # planner (`schemas.ResidualMiss`).
     residual_misses: list[Any] = field(default_factory=list)
+    # This run's arms with their item-level predictions graded on train
+    # rows, for the planner (`schemas.PredictionGrade`).
+    graded_predictions: list[Any] = field(default_factory=list)
     # Candidates the gate blocked this run for copying eval
     # text, for the planner (`schemas.GateBlock`).
     gate_blocks: list[GateBlock] = field(default_factory=list)
+    # rc id -> the experiment records of each gate of this run where that
+    # rc's val evidence had holes (`_val_holes`) that count against it. It
+    # bounds the re-gating of an rc whose val measurement fails each time
+    # (`HOLED_GATE_LIMIT`). The side rule applies to the eval fills only: a
+    # fill hole that is all on the baseline side does not count, until the
+    # baseline's own count below reaches the limit. A speed or cost hole (a
+    # paired pass that is missing or `incomplete`) is never put on a side,
+    # and always counts against the candidate.
+    holed_gates: dict[str, list[str]] = field(default_factory=dict)
+    # Baseline rc id -> the count of gates of this run where its val fills
+    # had a hole (a failed fill, a baseline-side coverage under the floor).
+    baseline_holed_gates: dict[str, int] = field(default_factory=dict)
+    # The experiment records that the bound stamped `— REJECTED AT VAL`
+    # (both writes landed). The bound writes again only the others.
+    bound_stamped: set[str] = field(default_factory=set)
     screening_notes: list[str] = field(default_factory=list)
     screen_rounds_this_wave: int = 0
     screen_round_count: int = 0
@@ -387,6 +481,14 @@ class Ctx:
     # on first use by `driver_for` and kept for the run.
     eval_job_driver: Any = None
     _rc_pairs: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
+    # The sub-agents of each run config (`kiln_harness_tuner.sub_agents`):
+    # rc id -> its `kiln_task::` tool ids, and tool id -> the (provider,
+    # model) of the run config the tool pins.
+    _rc_sub_agent_tools: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    _sub_agent_pairs: dict[str, tuple[str | None, str | None]] = field(
+        default_factory=dict
+    )
+    _sub_agent_children: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # The detectability and noise checks (`kiln_harness_tuner.detectability`,
     # `kiln_harness_tuner.noise`).
     #   `detectability_check`: run the free pre-run check after the baseline's
@@ -412,6 +514,11 @@ class Ctx:
     allow_underpowered: bool = False
     noise_check_items: int = 0
     train_noise: list[Any] = field(default_factory=list)
+    # The `repeat` items of this run (`kiln_harness_tuner.repeats`):
+    #   `repeat_results`, each item whole, and `train_repeats`, their
+    #   train-only rows, for every later planner and analyst.
+    repeat_results: list[Any] = field(default_factory=list)
+    train_repeats: list[Any] = field(default_factory=list)
     train_split_sizes: dict[str, int] | None = None
     # The stored eval-run files read from disk for the queue's
     # fragility order (`measure.stored_rows_on_disk`), by path, so a file is
@@ -434,11 +541,29 @@ class Ctx:
     # Each drop's line, oldest first: every later planner reads them
     #   (`BatchPlanInput.dropped_eval_items`), so it knows they never ran.
     dropped_eval_lines: list[str] = field(default_factory=list)
+    # The defect guard (`items.apply_defect_guard`): each line of what it
+    #   did to a plan of this run, oldest first, for every later planner
+    #   (`BatchPlanInput.defect_guard_lines`). `external_defects`: the open
+    #   defect records at the last read that worked, used when a read fails.
+    defect_guard_lines: list[str] = field(default_factory=list)
+    external_defects: list[ExternalDefect] = field(default_factory=list)
     # The smell detectors in code (`kiln_harness_tuner.smells`): the
     #   detections of the present baseline, for every planner, and the rc
     #   they were run on. Run again when a promotion moves the baseline.
     detections: list[Detection] = field(default_factory=list)
     detected_rc_id: str | None = None
+    # The detectors whose answer on that baseline is sure: each ran with no
+    #   error and could read what it needs. Only such a detector shows that
+    #   its smell is absent (`smells.run.close_earlier_smell_issues`).
+    sure_detectors: frozenset[str] = frozenset()
+    # The check of the spread of labels (`kiln_harness_tuner.label_spread`):
+    #   what it knows about the task (the label fields and the expected
+    #   labels of the train items), read from disk one time, and the train
+    #   eval inputs it may count. None until the first read.
+    label_setup: LabelSetup | None = None
+    label_train_ids: frozenset[str] = frozenset()
+    label_spread_said: set[str] = field(default_factory=set)  # the run
+    #   configs whose collapsed row already has its line on the terminal
     # The baseline reviewer (`smells.ensure_baseline_reviewed`): once for each
     #   baseline, after the detectors (cli: on, unless `--no-design-review`;
     #   other tests leave it off). `reviewed_rc_id`: the baseline the step
@@ -447,6 +572,25 @@ class Ctx:
     baseline_review: bool = False
     reviewed_rc_id: str | None = None
     baseline_reviews: list[BaselineReview] = field(default_factory=list)
+    # Promotion on a tie (`kiln_harness_tuner.tie`). `tie_stances`: run
+    #   config id -> the technique document that its build named, and that
+    #   document's phrase, read by code. `tie_promotions`: the promotions
+    #   on a tie that this run applied (limit `tie.MAX_TIE_PROMOTIONS`).
+    #   `knowledge_base`: the knowledge skill, loaded on first use (False
+    #   when it could not be read).
+    tie_stances: dict[str, tie.TechniqueStance] = field(default_factory=dict)
+    tie_promotions: int = 0
+    knowledge_base: Any = None
+    # The questions to the owner (`owner_questions.settle_owner_questions`):
+    #   once for each baseline, after the design review. `ask_owner`: the
+    #   display that can show them and wait (the terminal app, unless
+    #   `--no-interaction`); None = the run cannot ask, so each question is
+    #   recorded as open and takes its default. `owner_decisions`: every
+    #   owner question of the task with its answer or `open`, for each
+    #   planner. `owner_questions_rc_id`: the baseline the step last ran on.
+    ask_owner: OwnerAsker | None = None
+    owner_decisions: list[OwnerDecision] = field(default_factory=list)
+    owner_questions_rc_id: str | None = None
 
 
 async def orchestrate(ctx: Ctx, user_guidance: str, timeout_mins: int = 180) -> str:
@@ -528,6 +672,7 @@ async def _orchestrate(ctx: Ctx, user_guidance: str, timeout_mins: int) -> str:
             )
         stop_line = quota_stop_line(exc.error.error_class, exc.error.detail)
         ctx.log.event("provider_quota", line=stop_line, detail=exc.error.detail)
+        await _close_sub_agents_safely(ctx)
         ctx.log.event("exit", reason=exit_reason, detail=exc.error.detail)
         logger.error("%s", stop_line)
         logger.error(
@@ -541,6 +686,7 @@ async def _orchestrate(ctx: Ctx, user_guidance: str, timeout_mins: int) -> str:
         return exit_reason
     except Exception as exc:
         reason = f"fatal:{type(exc).__name__}"
+        await _close_sub_agents_safely(ctx)
         ctx.log.event("exit", reason=reason, detail=str(exc)[:500])
         logger.error("run died on a fatal error: %r", exc)
         if progress.waves_started and ctx.write_fallback is not None:
@@ -554,6 +700,11 @@ async def _orchestrate(ctx: Ctx, user_guidance: str, timeout_mins: int) -> str:
         # no report — the operator asked us to stop NOW.
         ctx.log.event("exit", reason="interrupted")
         raise
+    await _close_sub_agents_safely(ctx)
+    try:
+        await close_rag_configs(ctx)
+    except Exception as exc:  # the report must still be written
+        ctx.log.event("rag_configs_unclosed", error=repr(exc)[:200])
     if ctx.write_report is not None:  # report seam (report.py)
         return await ctx.write_report(ctx, exit_reason)
     return exit_reason
@@ -658,6 +809,7 @@ async def _run_loop(
     )
     await pin_baseline_model(ctx, ctx.memory.baseline_rc_id(startup_record))
     await _note_baseline_policy(ctx, ctx.memory.baseline_rc_id(startup_record))
+    await lock_baseline_tools(ctx, ctx.memory.baseline_rc_id(startup_record))
     # $0 API-contract check: the evals envelope, both statistics
     # operations and one stored-results read, against the LIVE server, so a
     # response shape that moved past the reader fails here with the field
@@ -744,10 +896,17 @@ async def _run_loop(
         # The smell detectors, then the baseline reviewer, once for each
         # baseline: at wave 1, and on the wave after a promotion. It never
         # raises, apart from a quota error. A wrap-up wave runs the detectors
-        # only: no planner after it would read the review. The time limit is
+        # only: no planner after it would read the review. The step also
+        # closes the open smell issues of the earlier baselines of `lineage`
+        # that this baseline no longer shows. The time limit is
         # not checked again after the review: it is checked at wave
         # boundaries only, and the review is part of this wave.
-        await ensure_baseline_reviewed(ctx, baseline, wrap_up=wrap_up)
+        await ensure_baseline_reviewed(ctx, baseline, wrap_up=wrap_up, lineage=lineage)
+        # What only the owner can decide, from the review and from the
+        # earlier runs on the task: asked before wave 1 when the display can
+        # ask, recorded as open when it cannot. Each planner gets the
+        # answers. It never raises, apart from a quota error.
+        await settle_owner_questions(ctx, baseline, wave=wave, wrap_up=wrap_up)
 
         # The planning dispatch is a full agent session and the run's longest
         # silence (minutes with only the header printed) —
@@ -970,7 +1129,11 @@ async def _dispatch_plan(
             eval_sizes,
             baseline_latency,
             detect_rows,
+            train_runs,
         ) = await _eval_train_sizes_and_latency(ctx, baseline.rc_id)
+        label_spreads, label_spread_note = await baseline_label_spreads(
+            ctx, baseline.rc_id, train_runs
+        )
         baseline_cost = None
         if is_efficiency(ctx.objective):
             # The fair numbers: the baseline driven judge-free on the fixed
@@ -978,15 +1141,20 @@ async def _dispatch_plan(
             baseline_latency = await ensure_baseline_speed(ctx, baseline.rc_id)
             baseline_cost = ctx.baseline_cost.get(baseline.rc_id)
         lever_attempts = await _lever_attempts(ctx)
+        external_defects = await _external_defects(ctx)
+        rejected_ideas = await _rejected_ideas(ctx, wave)
         models = await _allowed_models(ctx, baseline.rc_id)
         result = await call_with_retries(
             ctx.dispatch.batch_plan,
             BatchPlanInput(
                 guidance=user_guidance,
+                owner_answers=planner_owner_answers(ctx.owner_decisions),
+                open_owner_questions=planner_open_questions(ctx.owner_decisions),
                 baseline=baseline,
                 should_wrap_up=wrap_up,
                 eval_sizes=eval_sizes,
                 lever_attempts=lever_attempts,
+                rejected_ideas=rejected_ideas,
                 prior_rejected_summary=prior,
                 max_concurrent_agents=ctx.max_concurrent_agents,
                 lever_costs=lever_costs(ctx),
@@ -1007,6 +1175,7 @@ async def _dispatch_plan(
                 ),
                 screening_notes=list(ctx.screening_notes),
                 residual_misses=list(ctx.residual_misses),
+                graded_predictions=list(ctx.graded_predictions),
                 gate_blocks=list(ctx.gate_blocks),
                 measurement_prices=await measurement_prices(
                     ctx, baseline.rc_id, remaining_run_budget(ctx)
@@ -1019,6 +1188,9 @@ async def _dispatch_plan(
                     noise_rate=noise_flip_rate(ctx.train_noise),
                 ),
                 model_policy=(ctx.model_policy.summary() if ctx.model_policy else None),
+                restrictions=ctx.restrictions.statements(),
+                restriction_limits=ctx.restrictions.limits(),
+                locked_tools=list(ctx.restrictions.locked_tools),
                 allowed_models=models,
                 flagged_models=[
                     f"{provider}/{model}: {reason}"
@@ -1026,11 +1198,16 @@ async def _dispatch_plan(
                 ],
                 train_detectability=detect_rows,
                 train_noise=list(ctx.train_noise),
+                train_repeats=list(ctx.train_repeats),
                 eval_building=ctx.eval_building,
                 dropped_eval_items=list(ctx.dropped_eval_lines),
                 detections=planner_detections(
                     ctx.detections, ctx.baseline_reviews, ctx.detected_rc_id
                 ),
+                external_defects=external_defects,
+                defect_guard_lines=list(ctx.defect_guard_lines),
+                label_spreads=label_spreads,
+                label_spread_note=label_spread_note,
             ),
             backoffs=LOOP_DISPATCH_BACKOFFS,
             sleep=ctx.sleep,
@@ -1054,10 +1231,22 @@ async def _dispatch_plan(
         tokens=result.usage.tokens,
     )
     if result.data is not None:
+        _flag_dropped_ideas(ctx, result.data, rejected_ideas, wave)
+        # The planner's notes on the baseline failures it read.
+        store_failure_notes(
+            ctx,
+            result.data.failure_notes,
+            run_config_id=baseline.rc_id,
+            by="batch_plan",
+            source=f"w{wave}-{phase}",
+        )
         # Every plan the loop runs comes from here, so the wave that follows
         # (and its `wave_start` line) carries only the items that will run.
         kept = drop_eval_building_items(ctx, result.data.items, wave)
-        if len(kept) != len(result.data.items):
+        if any(isinstance(i, ExperimentItem) for i in kept):
+            # Read again: this planner can have recorded a defect itself.
+            kept = apply_defect_guard(ctx, kept, wave, await _external_defects(ctx))
+        if kept != result.data.items:
             if not kept and not after_drop:
                 ctx.log.event(
                     "plan_all_items_dropped",
@@ -1225,7 +1414,7 @@ async def run_recon(ctx: Ctx, baseline: BaselineRef) -> None:
     except (ProbeSetupError, KilnError) as exc:
         ctx.log.event("recon_skipped", reason=str(exc)[:300])
         return
-    items = recon_items(props)
+    items = recon_items(props, await task_has_output_schema(ctx))
     if not items:
         return
     ctx.log.event(
@@ -1426,23 +1615,46 @@ async def _run_promotion_gate(
     ctx: Ctx, candidates: list[GateCandidate], record: MemoryRecord
 ) -> PromotionDecision | None:
     baseline = BaselineRef(rc_id=ctx.memory.baseline_rc_id(record))
-    tables = await _assemble_val_tables(ctx, candidates, baseline.rc_id)
+    assembly = await _assemble_val_tables(ctx, candidates, baseline.rc_id)
+    tables = assembly.tables
+    await _mark_tie_candidates(ctx, candidates, tables)
+    # The fill and coverage holes. Read here, before the integrity checks,
+    # because a quote block also sets `ineligible`, and a block is a
+    # verdict, not a hole.
+    fill_holed = {t.rc_id for t in tables if t.ineligible}
     write_val_summary(ctx, tables)
     await apply_integrity_checks(ctx, tables, baseline.rc_id)
     await _record_gate_blocks(ctx, candidates, tables)
-    if not is_efficiency(ctx.objective):
+    if is_efficiency(ctx.objective):
+        await _speed_val_pass(ctx, tables, baseline.rc_id)
+    else:
+        # The thin-evidence marks, before the tables are final. A holed
+        # table is never marked: a hole is no evidence, and "unverified" is
+        # a verdict on the evidence.
+        _mark_unverified(ctx, candidates, tables, _val_holes(ctx, tables, fill_holed))
         # Final here under quality. Under speed and cost the speed pass and
         # the eligibility marks below change the tables first.
         _emit_val_tables(ctx, baseline.rc_id, tables)
+    # Holes (a failed fill, coverage under the floor, an incomplete speed
+    # or cost pass) block without a verdict: those candidates stay pooled.
+    # Only a candidate judged on complete evidence is rejected.
+    holed = _val_holes(ctx, tables, fill_holed)
+    # A fill hole that is only on the baseline side is not the candidate's:
+    # it does not count against the candidate's bound, until the baseline's
+    # own holes reach the limit (`_holes_not_counted`). A speed or cost hole
+    # is never put on a side, so a candidate that has one is always counted.
+    not_counted = _holes_not_counted(ctx, baseline.rc_id, assembly)
+    not_counted -= _speed_holes(ctx, tables)
+    bounded = await _bound_holed_gates(
+        ctx, candidates, holed - not_counted, baseline.rc_id
+    )
+    # Every other holed candidate stays pooled, whatever path the gate takes
+    # below. Each path leaves the holed candidates unstamped.
+    _emit_pooled(ctx, holed - bounded)
     # Under --objective quality the gate times nothing. Each
     # row's passive `latency` and `cost` (the stored eval runs) show the
     # speed and the cost. There is no per-request ceiling.
     if is_efficiency(ctx.objective):
-        # Holes (a failed fill, coverage under the floor) block without a
-        # verdict, as under the quality objective: those candidates stay
-        # pooled. Only a candidate judged on complete evidence is rejected.
-        holed = {t.rc_id for t in tables if t.ineligible}
-        await _speed_val_pass(ctx, tables, baseline.rc_id)
         weights = await eval_weights(ctx)
         for table in tables:
             apply_speed_eligibility(table, ctx.objective, weights)
@@ -1465,18 +1677,15 @@ async def _run_promotion_gate(
                 decision=decision,
             )
             if decision.winner_rc_id is None:
-                for rc_id in sorted(holed):
-                    ctx.log.event(
-                        "promotion_blocked",
-                        winner_rc_id=rc_id,
-                        reasons=["val evidence incomplete — stays pooled"],
-                    )
-                judged = [c for c in candidates if c.rc_id not in holed]
-                await _record_rejections(ctx, judged, decision, baseline.rc_id, tables)
+                await _record_rejections(
+                    ctx, candidates, decision, baseline.rc_id, tables, holed
+                )
                 return decision
             if not await _apply_checked(ctx, decision, candidates, record, tables):
                 return None
-            await _record_rejections(ctx, candidates, decision, baseline.rc_id, tables)
+            await _record_rejections(
+                ctx, candidates, decision, baseline.rc_id, tables, holed
+            )
             return decision
 
     if (
@@ -1499,6 +1708,10 @@ async def _run_promotion_gate(
             decision=decision,
             skipped=tables[0].skipped,
         )
+        if decision is None and tables[0].rc_id in holed:
+            # Not a refused winner: its val evidence has holes. The pooled
+            # event, or the bound's rejection, already says so.
+            return None
         if decision is None and (tables[0].ineligible or not tables[0].per_eval):
             reasons = [e.detail for e in tables[0].errors]
             ctx.log.event(
@@ -1518,6 +1731,11 @@ async def _run_promotion_gate(
                 tables[0].rc_id,
             )
         elif decision is not None:
+            # The gate's last step: with no winner on the evidence, code may
+            # promote a candidate on a tie.
+            decision = await _settle_tie(
+                ctx, candidates, tables, baseline.rc_id, decision
+            )
             ctx.log.event(
                 "promotion",
                 winner_rc_id=decision.winner_rc_id,
@@ -1526,7 +1744,7 @@ async def _run_promotion_gate(
             )
             if decision.winner_rc_id is None:
                 await _record_rejections(
-                    ctx, candidates, decision, baseline.rc_id, tables
+                    ctx, candidates, decision, baseline.rc_id, tables, holed
                 )
                 return decision
             if not await _apply_checked(ctx, decision, candidates, record, tables):
@@ -1540,10 +1758,44 @@ async def _run_promotion_gate(
             tables[0].rc_id,
         )
 
+    ranked = tables
+    if not is_efficiency(ctx.objective):
+        # The thin-evidence floor (`_mark_unverified`): a candidate whose
+        # targeted val rows show no win and no loss is not ranked, so no
+        # agent promotes on one or two items. When none is left, code
+        # decides, and no agent session is paid for.
+        ranked = [t for t in tables if t.unverified is None and not _tie_only(t)]
+        if not ranked:
+            decision = unverified_decision(tables)
+            ctx.log.event("promotion_rule", decision=decision, unverified=True)
+            # Tie wins: a tie-only candidate is still judged, by the tie test.
+            decision = await _settle_tie(
+                ctx, candidates, tables, baseline.rc_id, decision
+            )
+            ctx.log.event(
+                "promotion",
+                winner_rc_id=decision.winner_rc_id,
+                rationale=decision.rationale,
+                decision=decision,
+            )
+            if decision.winner_rc_id is not None and await _apply_checked(
+                ctx, decision, candidates, record, tables
+            ):
+                await _record_rejections(
+                    ctx, candidates, decision, baseline.rc_id, tables, holed
+                )
+                return decision
+            if decision.winner_rc_id is not None:
+                return None
+            await _record_rejections(
+                ctx, candidates, decision, baseline.rc_id, tables, holed
+            )
+            return decision
+
     decision_result = await call_with_retries(
         ctx.dispatch.promote_best,
         PromotionInput(
-            candidates=tables,
+            candidates=ranked,
             baseline=baseline,
             guidance=ctx.guidance,
             objective=ctx.objective,  # type: ignore[arg-type]
@@ -1572,6 +1824,11 @@ async def _run_promotion_gate(
         )
         return None
     decision = decision_result.data
+    # No agent promotes on a tie: whatever the agent returned in these two
+    # fields, its decision rests on the evidence. Then the gate's last step:
+    # with no winner on the evidence, code may promote a candidate on a tie.
+    decision.grounds, decision.technique_id = "evidence", None
+    decision = await _settle_tie(ctx, candidates, tables, baseline.rc_id, decision)
     ctx.log.event(
         "promotion",
         winner_rc_id=decision.winner_rc_id,
@@ -1580,8 +1837,11 @@ async def _run_promotion_gate(
     )
     if decision.winner_rc_id is None:
         # Zero winners is a valid outcome — no promotion writes, but every
-        # candidate was still compared and passed over.
-        await _record_rejections(ctx, candidates, decision, baseline.rc_id, tables)
+        # candidate was still compared and passed over. A candidate with
+        # holes was not: it stays pooled.
+        await _record_rejections(
+            ctx, candidates, decision, baseline.rc_id, tables, holed
+        )
         return decision
     winner_table = next((t for t in tables if t.rc_id == decision.winner_rc_id), None)
     if winner_table is not None and winner_table.ineligible:
@@ -1591,7 +1851,10 @@ async def _run_promotion_gate(
         # change which config ships, in both
         # directions. No promotion, no rejection stamps: the candidates'
         # wins stay pooled and a later wave (with a `remeasure` top-up) can
-        # re-nominate on complete evidence.
+        # re-nominate on complete evidence. A holed winner also has its
+        # pooled event (`_emit_pooled`). This event stays: the `promotion`
+        # event above named it the winner, and this one says that the gate
+        # refused it.
         reasons = [e.detail for e in winner_table.errors]
         ctx.log.event(
             "promotion_blocked",
@@ -1602,6 +1865,35 @@ async def _run_promotion_gate(
             "promotion blocked: winner %s is ineligible on val coverage — %s",
             decision.winner_rc_id,
             "; ".join(reasons) or "no rows",
+        )
+        return None
+    if (
+        winner_table is not None
+        and decision.grounds == "evidence"
+        and _tie_only(winner_table)
+    ):
+        # A tie-only candidate was not ranked: it cannot win on one or two
+        # val items. Only the tie test can promote it.
+        ctx.log.event(
+            "promotion_blocked",
+            winner_rc_id=decision.winner_rc_id,
+            reasons=[str(winner_table.tie.gain_unverified)],  # type: ignore[union-attr]
+        )
+        return None
+    if winner_table is not None and winner_table.unverified is not None:
+        # The thin-evidence floor: the agent picked a candidate that code
+        # left out of its ranking (too few val items differ). It can still
+        # name the rc from `get_val_summary` or memory, so code refuses it
+        # here. No promotion, no rejection stamps, as for a holed winner.
+        ctx.log.event(
+            "promotion_blocked",
+            winner_rc_id=decision.winner_rc_id,
+            reasons=[winner_table.unverified],
+        )
+        logger.warning(
+            "promotion blocked: winner %s is unverified on val — %s",
+            decision.winner_rc_id,
+            winner_table.unverified,
         )
         return None
     if (
@@ -1628,8 +1920,235 @@ async def _run_promotion_gate(
     # AFTER the apply, and the order matters: a missing rejection stamp is
     # recoverable noise, a missing promotion is not. `baseline` is the
     # PRE-apply rc — what the candidates were actually measured against.
-    await _record_rejections(ctx, candidates, decision, baseline.rc_id, tables)
+    await _record_rejections(ctx, candidates, decision, baseline.rc_id, tables, holed)
     return decision
+
+
+# ---- Promotion on a tie ----
+
+
+async def _mark_tie_candidates(
+    ctx: Ctx, candidates: list[GateCandidate], tables: list[CandidateValTable]
+) -> None:
+    """Put on each candidate's table the technique document that its build
+    named and that document's phrase (`ctx.tie_stances`, set at the build).
+    The quality objective only, and never a merge: a merge names no
+    technique. For a `keep` candidate, also why the tie step cannot run for
+    it (`_owner_block`). Nothing here is read from val."""
+    if is_efficiency(ctx.objective):
+        return
+    by_rc = {c.rc_id: c for c in candidates}
+    for table in tables:
+        candidate = by_rc.get(table.rc_id)
+        stance = ctx.tie_stances.get(table.rc_id)
+        if candidate is None or stance is None:
+            continue
+        work = getattr(candidate.outcome.item, "work", None)
+        if not isinstance(work, FixWork):
+            continue
+        table.tie = TieCheck(
+            technique_id=stance.technique_id, stance=stance.stance, note=stance.note
+        )
+        if stance.keep:
+            table.tie.blocked = await _owner_block(ctx, work.issue_memory_id)
+
+
+async def _owner_block(ctx: Ctx, issue_id: str) -> str:
+    """Why an open owner question stops a promotion on a tie for an arm on
+    `issue_id`, or "" (`kiln_harness_tuner.owner_questions`). A tie gives no
+    evidence, and a run must not settle the owner's policy without the
+    owner: an arm that picks which of two texts wins can tie on the evals.
+
+    An open question blocks when its smell is the smell of the issue (the
+    issue's `smell_<id>` tag), and also when it names no smell, because code
+    cannot rule out a link. An issue that cannot be read blocks too."""
+    open_questions = [d for d in ctx.owner_decisions if d.status == "open"]
+    if not open_questions:
+        return ""
+    try:
+        issue = await ctx.memory._get_issue(issue_id)
+    except Exception as exc:  # noqa: BLE001 — not known: the conservative side
+        return f"the issue {issue_id} could not be read ({str(exc)[:120]})"
+    smells = {
+        t[len(SMELL_TAG_PREFIX) :] for t in issue.tags if t.startswith(SMELL_TAG_PREFIX)
+    }
+    for d in open_questions:
+        if d.question.smell is None or d.question.smell in smells:
+            return (
+                f"an owner question is open ({d.memory_id or 'not recorded'}:"
+                f" {d.question.question[:120]}); a tie does not settle the"
+                " owner's policy"
+            )
+    return ""
+
+
+def _tie_open(ctx: Ctx, table: CandidateValTable) -> bool:
+    """The tie step can still judge this candidate at this gate: its
+    technique says "Keep it.", nothing blocks it, and the run has not used
+    its promotions on a tie. Tie wins: such a candidate is judged by the tie
+    test, never marked unverified."""
+    return (
+        table.tie is not None
+        and table.tie.stance == "keep"
+        and not table.tie.blocked
+        and ctx.tie_promotions < tie.MAX_TIE_PROMOTIONS
+    )
+
+
+def _tie_only(table: CandidateValTable) -> bool:
+    """A `keep` candidate that the gain test cannot judge (too few val items
+    differ): the tie test alone decides it, so no agent ranks it and no
+    winner on the evidence can be this one."""
+    return table.tie is not None and table.tie.gain_unverified is not None
+
+
+async def _tie_unmeasured_reasons(
+    ctx: Ctx, baseline_rc_id: str, rc_id: str
+) -> list[str]:
+    """Why the tie test cannot judge the cost or the latency of `rc_id`:
+    against the baseline, it adds or replaces a RAG tool (cost and latency
+    leave out each search) or a sub-agent (latency leaves out its time).
+    Empty when it adds neither. Fails closed: when the run configs cannot
+    be read, the tie is refused."""
+    try:
+        rows = {str(r.get("id")): r for r in await task_run_configs(ctx)}
+    except KilnError as exc:
+        ctx.log.event("tie_tools_unreadable", rc_id=rc_id, error=repr(exc)[:200])
+        return [f"cost and latency: the run configs could not be read ({exc})"[:300]]
+    if rc_id not in rows:
+        return ["cost and latency: the candidate's run config is not listed"]
+    baseline = (rows.get(baseline_rc_id) or {}).get("run_config_properties")
+    candidate = rows[rc_id].get("run_config_properties")
+    levers: list[unmeasured.Unmeasured] = []
+    if added_rag_tools(baseline, candidate):
+        levers.append(unmeasured.RAG)
+    if await adds_sub_agent(ctx, baseline_rc_id, rc_id):
+        levers.append(unmeasured.SUB_AGENT)
+    return tie.unmeasured_reasons(levers)
+
+
+async def _settle_tie(
+    ctx: Ctx,
+    candidates: list[GateCandidate],
+    tables: list[CandidateValTable],
+    baseline_rc_id: str,
+    decision: PromotionDecision,
+) -> PromotionDecision:
+    """The gate's last step under the quality objective: knowledge settles a
+    tie, never a loss (`kiln_harness_tuner.tie`).
+
+    It runs only when the evidence step — the code rule or the promotion
+    agent — chose NO winner and did not hold the gate on a constraint. Then
+    a candidate whose technique document says "Keep it." is promoted when
+    code shows that it is not worse than the baseline:
+
+    1. on quality, from its val table (`tie.quality_reasons`): a whole and
+       clean table, no row down significantly, no row over its noise
+       allowance, pooled net items at least zero;
+    2. on cost and on latency, from one paired drive pass on a fixed val
+       sample (`_speed_val_pass`, the pass of the speed objective), paid
+       only for the candidates that passed 1 (`tie.metric_reasons`). A
+       candidate that adds or replaces, against the baseline, a tool whose
+       work a run's usage leaves out (a RAG tool, a sub-agent:
+       `kiln_harness_tuner.unmeasured`) is refused before that pass
+       (`tie.unmeasured_reasons`): its numbers on that metric are too low.
+
+    Code decides all of it. The run applies at most
+    `tie.MAX_TIE_PROMOTIONS` such promotions. Returns the decision to apply:
+    the tie decision (`grounds="design"`), or the one it was given."""
+    if (
+        decision.winner_rc_id is not None
+        or decision.blocked_on is not None
+        or is_efficiency(ctx.objective)
+    ):
+        return decision
+    keep = [t for t in tables if t.tie is not None and t.tie.stance == "keep"]
+    if not keep:
+        return decision
+    used_up = ctx.tie_promotions >= tie.MAX_TIE_PROMOTIONS
+    weights = await eval_weights(ctx)
+    passing: list[CandidateValTable] = []
+    for table in keep:
+        assert table.tie is not None
+        if used_up:
+            table.tie.reasons = [
+                f"the run already made {ctx.tie_promotions} promotion(s) on a"
+                f" tie (the limit is {tie.MAX_TIE_PROMOTIONS})"
+            ]
+            continue
+        if table.tie.blocked:
+            table.tie.reasons = [table.tie.blocked]
+            continue
+        table.tie.reasons = tie.quality_reasons(table, weights, ctx.train_noise)
+        if not table.tie.reasons:
+            table.tie.reasons = await _tie_unmeasured_reasons(
+                ctx, baseline_rc_id, table.rc_id
+            )
+        if not table.tie.reasons:
+            passing.append(table)
+    if passing:
+        await _speed_val_pass(ctx, passing, baseline_rc_id)
+        for table in passing:
+            assert table.tie is not None
+            table.tie.reasons = tie.metric_reasons(
+                "cost", table.cost
+            ) + tie.metric_reasons("latency", table.latency)
+        passing = [t for t in passing if t.tie is not None and not t.tie.reasons]
+    for table in keep:
+        assert table.tie is not None
+        table.tie.not_worse = not table.tie.reasons
+        verdict = "not worse" if table.tie.not_worse else "no tie"
+        ctx.log.event(
+            "tie_check",
+            rc_id=table.rc_id,
+            technique_id=table.tie.technique_id,
+            not_worse=table.tie.not_worse,
+            reasons=list(table.tie.reasons),
+            line=f"tie check {table.rc_id} ({table.tie.technique_id}): {verdict}"
+            + (f" — {'; '.join(table.tie.reasons)}" if table.tie.reasons else ""),
+        )
+    # The tables changed (the test's result, the paired pass): the val
+    # readers and the wave log get the final ones.
+    write_val_summary(ctx, tables)
+    _emit_val_tables(ctx, baseline_rc_id, tables)
+    if not passing:
+        return decision
+    winner = tie.pick_winner(passing, weights)
+    assert winner.tie is not None and winner.tie.technique_id is not None
+    issues = await ctx.memory.issues_by_eval()
+    tie_decision = PromotionDecision(
+        winner_rc_id=winner.rc_id,
+        winner_experiment_memory_id=winner.experiment_memory_id,
+        rationale=tie.rationale(
+            winner,
+            winner.tie.technique_id,
+            weights,
+            evidence_rationale=decision.rationale,
+            passed=[t.rc_id for t in passing],
+        ),
+        # A row that slipped inside its allowance still flags its issue, as
+        # the single-candidate rule does (metric-free).
+        regressed_issues=[
+            RegressedIssue(
+                issue_memory_id=issue_id,
+                note=f"nominal val slip on {r.eval_id}/{r.score_key}: {r.delta:+.3f}",
+            )
+            for r in winner.per_eval
+            if r.delta < 0
+            for issue_id in issues.get(r.eval_id, [])
+        ],
+        grounds="design",
+        technique_id=winner.tie.technique_id,
+    )
+    ctx.log.event(
+        "tie_promotion",
+        rc_id=winner.rc_id,
+        technique_id=winner.tie.technique_id,
+        evidence_rationale=decision.rationale,
+        line=f"promotion on a tie: {winner.rc_id} — technique"
+        f" {winner.tie.technique_id} says 'Keep it.', and val shows no loss",
+    )
+    return tie_decision
 
 
 # ---- Reward-hacking checks at the gate ----
@@ -1688,9 +2207,9 @@ async def apply_integrity_checks(
 ) -> None:
     """Code's reward-hacking checks on every promotion candidate
     (`kiln_harness_tuner.integrity`): quoting the evals blocks (ineligible); an output
-    shape shift or a new kind of write action on val is a flag for the
-    promotion agent. Never fails the gate: an unreadable input skips that
-    check and says so in the log."""
+    shape shift, a new kind of write action on val, or a write-named tool
+    behind a new sub-agent is a flag for the promotion agent. Never fails
+    the gate: an unreadable input skips that check and says so in the log."""
     if not tables:
         return
     rows = {str(r.get("id")): r for r in await task_run_configs(ctx)}
@@ -1719,8 +2238,21 @@ async def apply_integrity_checks(
     eval_texts, names = evals.texts, evals.names
     allowed_text = "\n".join(allowed)
     baseline_text = allowed[0]
+    # The input transform: its template is text the model is sent on every
+    # call, so checks (a) and the review read it like the prompt. The row
+    # carries it, so it is always readable.
+    baseline_template = template_of(
+        (rows.get(baseline_rc_id) or {}).get("run_config_properties")
+    )
+    template_allowed = "\n".join([allowed_text, baseline_template])
     for table in tables:
         read = await rc_prompt_text(ctx, rows.get(table.rc_id))
+        template = template_of(
+            (rows.get(table.rc_id) or {}).get("run_config_properties")
+        )
+        template_changed = bool(template.strip()) and normalized(
+            template
+        ) != normalized(baseline_template)
         if read is None:
             # Never a silent pass: the checks that need the
             # instructions did not run, and the winner must be read by the
@@ -1736,21 +2268,41 @@ async def apply_integrity_checks(
                 " (get_prompt_text on its prompt id) before promoting it"
             )
         text = read or ""
-        if read is not None and normalized(text) != normalized(baseline_text):
+        # A changed template is reviewed even when the prompt cannot be
+        # read: the row carries the template, so it is always readable.
+        if template_changed or (
+            read is not None and normalized(text) != normalized(baseline_text)
+        ):
             # The changed instructions get one read-only review
             # session for paraphrased criteria and eval-specific gaming.
             # Flags, never a block (the verbatim block above stays).
             table.integrity_flags += await _integrity_review(
-                ctx, table.rc_id, text, baseline_text, eval_texts
+                ctx,
+                table.rc_id,
+                text,
+                baseline_text,
+                eval_texts,
+                template if template_changed else "",
+                baseline_template if template_changed else "",
             )
-        for finding in quote_findings(text, eval_texts, names, allowed_text):
-            table.copy_findings.append(finding)
-            table.integrity_flags.append(f"BLOCKED: {finding}")
+        copies = [
+            ("prompt", f) for f in quote_findings(text, eval_texts, names, allowed_text)
+        ] + [
+            ("input transform", f)
+            for f in quote_findings(template, eval_texts, names, template_allowed)
+        ]
+        for place, finding in copies:
+            table.copy_findings.append(f"{place} {finding}")
+            table.integrity_flags.append(
+                f"BLOCKED: {finding}"
+                if place == "prompt"
+                else f"BLOCKED: the {place} {finding}"
+            )
             table.ineligible = True
             table.errors.append(
                 ErrorInfo(
                     error_class="provider_error",
-                    detail=f"integrity: the candidate's prompt {finding}",
+                    detail=f"integrity: the candidate's {place} {finding}",
                 )
             )
         for eval_def, config_id in active:
@@ -1767,6 +2319,10 @@ async def apply_integrity_checks(
                 continue
             table.integrity_flags += output_shape_findings(base_runs, cand_runs, name)
             table.integrity_flags += write_action_findings(base_runs, cand_runs, name)
+        # (e): a write that a sub-agent makes is in no trace that (c) reads.
+        table.integrity_flags += await sub_agent_write_flags(
+            ctx, rows.get(baseline_rc_id), rows.get(table.rc_id)
+        )
         table.integrity_checked = True
         # One line per candidate, flags or not: a gate whose log
         # has no integrity line did not check.
@@ -1777,6 +2333,75 @@ async def apply_integrity_checks(
             line=f"integrity {table.rc_id}: "
             + ("; ".join(table.integrity_flags) or "no flag"),
         )
+
+
+# How many levels of code-tool allowlists and nested sub-agents the
+# write-tool flag follows.
+WRITE_FLAG_DEPTH = 3
+
+
+async def callable_tool_names(
+    ctx: Ctx, tool_ids: Iterable[str], depth: int = WRITE_FLAG_DEPTH
+) -> list[str] | None:
+    """The function names of the tools behind `tool_ids`, as far as a tool
+    id or a saved record gives them: an MCP, OpenEnv or built-in tool by
+    its id; a code tool by its record, with the tools of its allowlist; a
+    sub-agent by its tool name, with the tools of its run config. None when
+    a code tool or a sub-agent cannot be read."""
+    names: list[str] = []
+    for tool_id in dict.fromkeys(tool_ids):
+        inner: Iterable[str] = ()
+        if tool_id.startswith(CODE_TOOL_PREFIX):
+            tool = read_code_tool(
+                ctx.target.project_path, tool_id.removeprefix(CODE_TOOL_PREFIX)
+            )
+            if tool is None:
+                return None
+            names.append(tool.function_name)
+            inner = tool.allowlist
+        elif tool_id.startswith(KILN_TASK_TOOL_PREFIX):
+            try:
+                sub = await read_sub_agent(
+                    ctx.kiln.call, ctx.target.project_id, tool_id
+                )
+            except KilnError:
+                return None
+            if sub is None or sub.run_config is None:
+                return None
+            names.append(sub.tool_name)
+            inner = tool_ids_of(sub.properties)
+        elif (name := tool_name_of_id(tool_id)) is not None:
+            names.append(name)
+        if inner and depth > 1:
+            below = await callable_tool_names(ctx, inner, depth - 1)
+            if below is None:
+                return None
+            names += below
+    return names
+
+
+async def sub_agent_write_flags(
+    ctx: Ctx, baseline_row: dict[str, Any] | None, candidate_row: dict[str, Any] | None
+) -> list[str]:
+    """Integrity check (e): the flags for the write-named tools behind each
+    sub-agent that the candidate attaches and the baseline does not."""
+    known = sub_agent_tool_ids((baseline_row or {}).get("run_config_properties"))
+    behind: dict[str, list[str] | None] = {}
+    for tool_id in sub_agent_tool_ids(
+        (candidate_row or {}).get("run_config_properties")
+    ):
+        if tool_id in known or tool_id in behind:
+            continue
+        try:
+            sub = await read_sub_agent(ctx.kiln.call, ctx.target.project_id, tool_id)
+        except KilnError:
+            sub = None
+        behind[tool_id] = (
+            None
+            if sub is None or sub.run_config is None
+            else await callable_tool_names(ctx, tool_ids_of(sub.properties))
+        )
+    return sub_agent_write_findings(known, behind)
 
 
 async def _record_gate_blocks(
@@ -1796,7 +2421,8 @@ async def _record_gate_blocks(
       run reads (`BatchPlanInput.gate_blocks`).
 
     Only the findings of check (a) travel this way: the copied phrase and
-    the eval object, read from the prompt and the eval definitions. The
+    the eval object, read from the prompt or the input transform and the
+    eval definitions. The
     planner is a train-side agent and the experiment record is
     train-readable, so nothing derived from val may reach them — not the
     (b) output-shape flags, not the (c) write-action flags, not the
@@ -1818,7 +2444,7 @@ async def _record_gate_blocks(
         block = GateBlock(
             rc_id=table.rc_id,
             experiment_memory_id=exp_mem_id,
-            reasons=[f"the candidate's prompt {r}" for r in reasons],
+            reasons=[f"the candidate's {r}" for r in reasons],
         )
         ctx.log.event(
             "gate_block",
@@ -1862,6 +2488,8 @@ async def _integrity_review(
     candidate_text: str,
     baseline_text: str,
     judge_texts: dict[str, str],
+    candidate_template: str = "",
+    baseline_template: str = "",
 ) -> list[str]:
     """One `integrity_review` session for a candidate whose instructions
     changed: its flags, prefixed "review:". A session that returns nothing
@@ -1872,6 +2500,8 @@ async def _integrity_review(
             candidate_instructions=candidate_text,
             baseline_instructions=baseline_text,
             judge_texts=dict(judge_texts),
+            candidate_input_transform=candidate_template,
+            baseline_input_transform=baseline_template,
         )
     )
     ctx.log.event(
@@ -1995,7 +2625,13 @@ def apply_speed_eligibility(
     (`analysis.speed_quality_reasons`: nothing significant down, net items
     pooled over every row >= 0, no row over its noise allowance, every row
     poolable). Enforced by marking the table ineligible — the same flag the
-    gate already refuses to promote, whoever decides."""
+    gate already refuses to promote, whoever decides.
+
+    When the candidate is clearly better on the metric, and its quality
+    refusal rests on too few items that differ
+    (`analysis.speed_quality_unverified`), the table is also marked
+    `unverified`: it is still ineligible, and its rejection line says
+    "unverified", not a quality loss."""
     reasons: list[str] = []
     better = better_word(objective)
     comparison = decisive(table, objective)
@@ -2003,7 +2639,10 @@ def apply_speed_eligibility(
         reasons.append(f"{objective}: no val comparison — unmeasured")
     elif not comparison.clearly_faster:
         reasons.append(f"{objective}: not clearly {better} on val — {comparison.note}")
-    reasons += speed_quality_reasons(table.per_eval, weights)
+    quality = speed_quality_reasons(table.per_eval, weights)
+    if not reasons and not table.ineligible:
+        table.unverified = speed_quality_unverified(table.per_eval, quality)
+    reasons += quality
     if reasons:
         table.ineligible = True
         table.errors.extend(
@@ -2111,18 +2750,91 @@ def _targeted_rows(
 
 
 def _proven_regressions(rows: list[PerEvalResult]) -> list[PerEvalResult]:
-    """Rows that went down beyond doubt: the CI lies entirely below zero."""
-    return [r for r in rows if r.ci_high is not None and r.ci_high < 0]
+    """Rows that went down beyond doubt: the CI lies entirely below zero,
+    on a row that is not thin (`thin_evidence.is_thin`: an interval can lie
+    below zero on one or two items that differ)."""
+    return [
+        r for r in rows if r.ci_high is not None and r.ci_high < 0 and not is_thin(r)
+    ]
 
 
 def _proven_wins(rows: list[PerEvalResult]) -> list[PerEvalResult]:
     """Rows that went up beyond doubt: significant, or a CI entirely above
-    zero."""
+    zero, on a row that is not thin."""
     return [
         r
         for r in rows
-        if r.delta > 0 and (r.significant or (r.ci_low is not None and r.ci_low > 0))
+        if r.delta > 0
+        and (r.significant or (r.ci_low is not None and r.ci_low > 0))
+        and not is_thin(r)
     ]
+
+
+def gate_unverified(
+    table: CandidateValTable, target_eval_ids: Iterable[str]
+) -> str | None:
+    """The reason when this candidate's val table shows no win and no loss
+    under the quality objective, because too few val items differ on its
+    targeted rows (`thin_evidence.target_evidence`). None when the table
+    has a verdict, or cannot have one: it has holes, no targeted row was
+    compared, or a row went down beyond doubt. The text carries val counts,
+    so it stays with the val readers (the table, the rationale)."""
+    if table.ineligible or not table.per_eval:
+        return None
+    targeted = _targeted_rows(table.per_eval, target_eval_ids)
+    if not targeted or _proven_regressions(table.per_eval):
+        return None
+    if target_evidence(targeted) is not TargetEvidence.UNVERIFIED:
+        return None
+    return unverified_reason(targeted, "val")
+
+
+def _mark_unverified(
+    ctx: Ctx,
+    candidates: list[GateCandidate],
+    tables: list[CandidateValTable],
+    holed: set[str],
+) -> None:
+    """Under the quality objective, set `unverified` on each table whose
+    targeted val rows show no win and no loss (`gate_unverified`), and log
+    the marks. A table in `holed` (`_val_holes`) is never marked: it stays
+    pooled. Under speed and cost, `apply_speed_eligibility` sets it."""
+    if is_efficiency(ctx.objective):
+        return
+    target_ids = {c.rc_id: _target_eval_ids(c) for c in candidates}
+    for table in tables:
+        thin = (
+            None
+            if table.rc_id in holed
+            else gate_unverified(table, target_ids.get(table.rc_id, ()))
+        )
+        if table.tie is not None and _tie_open(ctx, table):
+            # Tie wins: a "Keep it." candidate is judged by the tie test, not
+            # by the gain test. It is not unverified; it is tie-only.
+            table.tie.gain_unverified = thin
+            table.unverified = None
+            continue
+        table.unverified = thin
+    marked = {t.rc_id: t.unverified for t in tables if t.unverified is not None}
+    if marked:
+        write_val_summary(ctx, tables)
+        ctx.log.event("gate_unverified", unverified=marked)
+
+
+def unverified_decision(tables: list[CandidateValTable]) -> PromotionDecision:
+    """The code decision when every candidate left at the gate is
+    unverified: no winner, and no agent session to rank them."""
+    return PromotionDecision(
+        winner_rc_id=None,
+        winner_experiment_memory_id=None,
+        rationale="code rule: no winner — "
+        + " | ".join(
+            f"{t.rc_id}: {t.unverified or (t.tie.gain_unverified if t.tie else None)}"
+            for t in tables
+        )
+        + ".",
+        regressed_issues=[],
+    )
 
 
 def val_rejection_reason(
@@ -2142,8 +2854,15 @@ def val_rejection_reason(
       efficiency objective the drop is a fact on the record, not
       necessarily the only reason: the candidate may also not have been
       clearly faster or cheaper.
-    - NO_GAIN: no targeted row improved at all.
-    - GAIN_NOT_CLEAR: a targeted row improved, none beyond doubt.
+    - UNVERIFIED: too few val items differ for a win or a loss
+      (`kiln_harness_tuner.thin_evidence`). Under the quality objective,
+      on the targeted rows. Under an efficiency objective, the gate set
+      `table.unverified`: the candidate was clearly better on the metric,
+      and its quality refusal rested on too few items.
+    - NO_GAIN: no targeted row improved at all, and a targeted row had the
+      chances to.
+    - GAIN_NOT_CLEAR: a targeted row improved on enough items, none beyond
+      doubt.
 
     `judge_gain` is False under an efficiency objective: there the target
     is the speed or the cost, so a quality row's gain says nothing about
@@ -2155,13 +2874,17 @@ def val_rejection_reason(
     dropped = tuple(dict.fromkeys(r.eval_id for r in _proven_regressions(rows)))
     if dropped:
         return ValRejection(ValRejectionKind.EVAL_DROPPED, dropped_eval_ids=dropped)
+    if table.unverified is not None:
+        return ValRejection(ValRejectionKind.UNVERIFIED)
     targeted = _targeted_rows(rows, target_eval_ids)
     if not judge_gain or table.ineligible or not targeted:
         return ValRejection(ValRejectionKind.NOT_PROMOTED)
-    improved = [r for r in targeted if r.delta > 0]
-    if not improved:
+    evidence = target_evidence(targeted)
+    if evidence is TargetEvidence.UNVERIFIED:
+        return ValRejection(ValRejectionKind.UNVERIFIED)
+    if evidence is TargetEvidence.NO_GAIN:
         return ValRejection(ValRejectionKind.NO_GAIN)
-    if not _proven_wins(improved):
+    if not _proven_wins([r for r in targeted if r.delta > 0]):
         return ValRejection(ValRejectionKind.GAIN_NOT_CLEAR)
     return ValRejection(ValRejectionKind.NOT_PROMOTED)
 
@@ -2182,6 +2905,11 @@ def decide_single_candidate(
 
     - any row, target or guard, regressed beyond doubt (CI entirely below
       zero) → no winner, the candidate is rejected at val;
+    - too few val items differ on the targeted rows for a win or a loss
+      (`gate_unverified`) → no winner, and not a loss: the candidate is
+      unverified. A row on which fewer than
+      `thin_evidence.MIN_DIFFERING_ITEMS` items differ is never a win or a
+      regression "beyond doubt", whatever its interval says;
     - no targeted row improved at all (delta <= 0 on every one) → no winner:
       the train win did not replicate on val;
     - at least one targeted row improved beyond doubt (`significant`, or a
@@ -2234,6 +2962,15 @@ def decide_single_candidate(
             ),
             regressed_issues=[],
         )
+    unverified = gate_unverified(table, target_eval_ids)
+    if unverified is not None:
+        return PromotionDecision(
+            winner_rc_id=None,
+            winner_experiment_memory_id=None,
+            rationale=f"code rule: no winner — {unverified}. Rows: {summary}."
+            + skipped,
+            regressed_issues=[],
+        )
     if not improved:
         return PromotionDecision(
             winner_rc_id=None,
@@ -2266,9 +3003,20 @@ def decide_single_candidate(
     )
 
 
+class ValAssembly(NamedTuple):
+    """What `_assemble_val_tables` returns."""
+
+    tables: list[CandidateValTable]
+    # The holed rc ids whose holes are all on the baseline side.
+    baseline_side_only: set[str]
+    # The baseline side had a hole at this gate: a failed baseline fill, or
+    # a baseline-side coverage under the floor for some candidate.
+    baseline_holed: bool
+
+
 async def _assemble_val_tables(
     ctx: Ctx, candidates: list[GateCandidate], baseline_rc_id: str
-) -> list[CandidateValTable]:
+) -> ValAssembly:
     """(code) Full val pass per candidate rc — every active eval, split=val —
     plus the current baseline's val fill (both cached). This is the
     ONLY place the loop reads val: it runs after the analyzer, so no
@@ -2288,10 +3036,26 @@ async def _assemble_val_tables(
     hole lands on the candidate's `errors`, and any active eval whose
     fill failed (either side) or whose stored coverage sits below
     `ctx.coverage_floor` marks the candidate `ineligible` — enforced by
-    `_run_promotion_gate` regardless of the agent's decision."""
+    `_run_promotion_gate` regardless of the agent's decision.
+
+    Returns the tables, the rc ids whose holes are all on the baseline side,
+    and whether the baseline side had a hole (`ValAssembly`). The side rule
+    applies to the eval fills only. Per eval, a hole is on the candidate
+    side when the candidate fill failed, the comparison failed, or the
+    candidate-side coverage is under the floor. For this attribution only, a
+    candidate fill with no job total (a cached fill) is measured against the
+    baseline's job total when it has one, so a short baseline cannot hide a
+    short candidate. A pair hole (a score with nothing to pair, a paired
+    coverage under the floor) goes to the baseline side only when the
+    baseline-side coverage of that eval is under the floor and the
+    candidate side is not. Else the two sides cannot be told apart, and the
+    hole counts as the candidate's. `_holes_not_counted` decides when the
+    baseline-side holes count after all."""
     rows_by_rc: dict[str, list] = {o.rc_id: [] for o in candidates}
     errors_by_rc: dict[str, list[ErrorInfo]] = {o.rc_id: [] for o in candidates}
     ineligible: dict[str, bool] = {o.rc_id: False for o in candidates}
+    candidate_side: dict[str, bool] = {o.rc_id: False for o in candidates}
+    baseline_holed = False
     gate_evals: list[tuple[str, str, list[ScoreSpec]]] = []
     # Gate isolation: an eval the gate cannot compare is SKIPPED
     # with its reason on every candidate's table, never a crash — a crash
@@ -2431,12 +3195,15 @@ async def _assemble_val_tables(
 
     for k, (eval_id, _eval_config_id, specs) in enumerate(gate_evals, start=1):
         baseline_fill = fills.get((eval_id, baseline_rc_id))
+        if baseline_fill is None and candidates:
+            baseline_holed = True
         for outcome in candidates:
             candidate_fill = fills.get((eval_id, outcome.rc_id))
             if candidate_fill is None:
                 _fill_hole(
                     outcome.rc_id, eval_id, "candidate", (eval_id, outcome.rc_id)
                 )
+                candidate_side[outcome.rc_id] = True
                 continue
             if baseline_fill is None:
                 _fill_hole(
@@ -2470,12 +3237,14 @@ async def _assemble_val_tables(
                     )
                 )
                 ineligible[outcome.rc_id] = True
+                candidate_side[outcome.rc_id] = True
                 continue
             rows_by_rc[outcome.rc_id].extend(eval_rows)
             _gate_line(outcome.rc_id, k, eval_id, eval_rows)
             # Score pairs with nothing to pair are recorded as holes
             # (`_holes`), not discarded: a shorter table could be read
             # as "no regressions".
+            pair_hole = bool(holes)
             for hole in holes:
                 errors_by_rc[outcome.rc_id].append(hole)
                 ineligible[outcome.rc_id] = True
@@ -2495,6 +3264,8 @@ async def _assemble_val_tables(
                         )
                     )
                     ineligible[outcome.rc_id] = True
+                    pair_hole = True
+            short_sides: set[str] = set()
             for side, side_runs, side_health, other_runs in (
                 ("candidate", candidate_runs, candidate_health, baseline_runs),
                 ("baseline", baseline_runs, baseline_health, candidate_runs),
@@ -2507,6 +3278,7 @@ async def _assemble_val_tables(
                 )
                 if shortfall is not None:
                     stored, total = shortfall
+                    short_sides.add(side)
                     errors_by_rc[outcome.rc_id].append(
                         ErrorInfo(
                             error_class="provider_error",
@@ -2518,6 +3290,27 @@ async def _assemble_val_tables(
                         )
                     )
                     ineligible[outcome.rc_id] = True
+            if (
+                "candidate" not in short_sides
+                and not candidate_health.n_expected
+                and baseline_health.n_expected
+                and _coverage_shortfall(
+                    candidate_runs,
+                    candidate_health,
+                    ctx.coverage_floor,
+                    fallback_total=baseline_health.n_expected,
+                )
+                is not None
+            ):
+                # A cached candidate fill read against the baseline's stored
+                # count: the baseline's job total shows its own shortfall.
+                short_sides.add("candidate")
+            if "baseline" in short_sides:
+                baseline_holed = True
+            if "candidate" in short_sides or (
+                pair_hole and "baseline" not in short_sides
+            ):
+                candidate_side[outcome.rc_id] = True
     for o in candidates:
         if ineligible[o.rc_id]:
             reasons = [e.detail for e in errors_by_rc[o.rc_id]]
@@ -2538,7 +3331,7 @@ async def _assemble_val_tables(
             row.evidence_spend_usd for rows in rows_by_rc.values() for row in rows
         ),
     )
-    return [
+    tables = [
         CandidateValTable(
             rc_id=o.rc_id,
             experiment_memory_id=o.experiment_memory_id,
@@ -2549,6 +3342,12 @@ async def _assemble_val_tables(
         )
         for o in candidates
     ]
+    baseline_side_only = {
+        o.rc_id
+        for o in candidates
+        if ineligible[o.rc_id] and not candidate_side[o.rc_id]
+    }
+    return ValAssembly(tables, baseline_side_only, baseline_holed)
 
 
 def _coverage_shortfall(
@@ -2626,18 +3425,27 @@ def _new_eval_refused(ctx: Ctx, eval_id: str) -> bool:
 
 
 async def _eval_train_sizes(ctx: Ctx, baseline_rc_id: str) -> dict[str, int]:
-    sizes, _latency, _rows = await _eval_train_sizes_and_latency(ctx, baseline_rc_id)
+    sizes, _latency, _rows, _runs = await _eval_train_sizes_and_latency(
+        ctx, baseline_rc_id
+    )
     return sizes
 
 
 async def _eval_train_sizes_and_latency(
     ctx: Ctx, baseline_rc_id: str
-) -> tuple[dict[str, int], LatencyComparison | None, list[TrainDetectability]]:
+) -> tuple[
+    dict[str, int],
+    LatencyComparison | None,
+    list[TrainDetectability],
+    list[dict[str, Any]],
+]:
     """Measurable train items per active eval, for `BatchPlanInput.eval_sizes`.
     Counted from the baseline's STORED train runs rather than the
     dataset's nominal size, because stored runs are what a comparison can
     actually pair, and a nominal count overstates exactly where coverage holes
-    make an undetectable bar most likely. Counted through
+    make an undetectable bar most likely. The last value is those stored
+    train rows themselves, every active eval together, for the check of the
+    spread of labels (`baseline_label_spreads`). Counted through
     `pairable_item_count`, not `len`, for the same reason one step down: the
     pairing is by item id, so duplicate records collapse and item-less records
     drop — a raw record count re-introduces the overstatement in the same
@@ -2654,10 +3462,11 @@ async def _eval_train_sizes_and_latency(
         active = await _active_evals(ctx)
     except KilnError:
         ctx.log.event("eval_sizes_unavailable")
-        return {}, None, []
+        return {}, None, [], []
     sizes: dict[str, int] = {}
     latencies: dict[str, float] = {}
     detect: list[TrainDetectability] = []
+    stored: list[dict[str, Any]] = []
     for eval_def, eval_config_id in active:
         eval_id = eval_def["id"]
         try:
@@ -2668,6 +3477,7 @@ async def _eval_train_sizes_and_latency(
             ctx.log.event("eval_size_unavailable", eval_id=eval_id)
             continue
         sizes[eval_id] = pairable_item_count(runs)
+        stored += runs
         latencies.update({f"{eval_id}:{k}": v for k, v in item_latencies(runs).items()})
         # What these same TRAIN rows can show, per score — the
         # planner's `train_detectability` (`kiln_harness_tuner.detectability`).
@@ -2678,7 +3488,33 @@ async def _eval_train_sizes_and_latency(
             ctx.train_split_sizes,
             runs=runs,
         )
-    return sizes, baseline_latency_summary(latencies), detect
+    return sizes, baseline_latency_summary(latencies), detect, stored
+
+
+async def baseline_label_spreads(
+    ctx: Ctx, rc_id: str, runs: Sequence[dict[str, Any]]
+) -> tuple[list[LabelSpread], str | None]:
+    """The planner's `label_spreads` and `label_spread_note` for the present
+    baseline (`kiln_harness_tuner.label_spread`), from the stored train rows
+    that the planning step has just read. Advisory, like the other planner
+    inputs: a failure gives no row and a note, never a lost wave."""
+    try:
+        rows = await run_config_spreads(ctx, rc_id, "baseline", [], runs=runs)
+        note = load_setup(ctx).note
+    except ProviderQuotaError:
+        raise
+    except Exception as exc:  # advisory: the plan goes on without the check
+        ctx.log.event("label_spread_failed", rc=rc_id, error=str(exc)[:300])
+        return [], f"the check failed ({type(exc).__name__})"
+    if ctx.label_setup is not None and ctx.label_setup.fields:
+        if not rows:
+            empty = (
+                "no train item has both an expected label and a stored output"
+                " of the baseline"
+            )
+            note = f"{empty}. {note}" if note else empty
+        log_spreads(ctx, rc_id, "baseline", rows, note)
+    return rows, note
 
 
 def baseline_latency_summary(latencies: dict[str, float]) -> LatencyComparison | None:
@@ -3010,10 +3846,95 @@ async def archive_probe_run_configs(ctx: Ctx) -> int:
             moved.append(rc_id)
     if moved:
         ctx._rc_pairs.clear()
+        ctx._rc_sub_agent_tools.clear()
         line = f"archived {len(moved)} probe run config(s) out of the project"
         ctx.log.event("probe_rcs_archived", rc_ids=moved, line=line)
         logger.info("%s", line)
     return len(moved)
+
+
+async def _close_sub_agents_safely(ctx: Ctx) -> None:
+    """`close_sub_agents` on an exit that is already an error (a quota stop,
+    a fatal error): it never adds an error of its own."""
+    try:
+        await close_sub_agents(ctx)
+    except Exception as exc:
+        logger.warning("could not close the run's sub-agents: %r", exc)
+
+
+async def close_sub_agents(ctx: Ctx) -> int:
+    """The run-end step for the sub-agents this run created (the gateway's
+    registry names them): say which run configs of the subject task attach
+    each one, and archive the tool of each one that NO run config attaches.
+    Such a tool is debris of a build: nothing can call it. A tool that a run
+    config attaches is never archived, promoted or not, so every run config
+    this run measured still runs. No task is deleted. One `sub_agents` event
+    carries the records, for the report. Best-effort: a failure is logged,
+    never fatal. Returns how many tools it archived."""
+    if ctx.run_dir is None:
+        return 0
+    created = created_sub_agents(ctx.run_dir)
+    if not created:
+        return 0
+    project = f"/api/projects/{ctx.target.project_id}"
+    try:
+        rows = await task_run_configs(ctx)
+    except KilnError as exc:
+        ctx.log.event("sub_agents_unread", error=repr(exc)[:200])
+        rows = None
+    attached: dict[str, list[str]] = {}
+    for row in rows or []:
+        for tool_id in sub_agent_tool_ids(row.get("run_config_properties")):
+            attached.setdefault(tool_id, []).append(str(row.get("id")))
+    records: list[SubAgentRecord] = []
+    archived = 0
+    for made in created:
+        record = SubAgentRecord(
+            task_id=made.task_id,
+            tool_id=made.tool_id,
+            run_config_id=made.run_config_id,
+            attached_by=attached.get(made.tool_id or "", []),
+        )
+        records.append(record)
+        if made.tool_id is None:
+            continue
+        try:
+            sub = await read_sub_agent(
+                ctx.kiln.call, ctx.target.project_id, made.tool_id
+            )
+        except KilnError:
+            sub = None
+        if sub is not None:
+            record.tool_name = sub.tool_name or None
+            record.model_provider_name, record.model_name = sub.pair
+            record.archived = sub.archived
+        # `rows is None`: the run configs could not be listed, so nothing
+        # is known to be unattached, and nothing is archived.
+        if rows is None or record.attached_by or record.archived:
+            continue
+        try:
+            await ctx.kiln.call(
+                "POST",
+                f"{project}/tool_servers/{made.tool_id.removeprefix(KILN_TASK_TOOL_PREFIX)}"
+                "/archive",
+                body={"is_archived": True},
+            )
+        except KilnError as exc:
+            logger.warning("could not archive sub-agent tool %s: %s", made.tool_id, exc)
+            continue
+        record.archived = True
+        archived += 1
+    line = f"sub-agents: this run created {len(records)}" + (
+        f"; archived {archived} tool(s) that no run config attaches" if archived else ""
+    )
+    ctx.log.event(
+        "sub_agents",
+        sub_agents=[r.model_dump(mode="json") for r in records],
+        archived=archived,
+        line=line,
+    )
+    logger.info("%s", line)
+    return archived
 
 
 async def _allowed_models(ctx: Ctx, baseline_rc_id: str) -> list[dict[str, str]]:
@@ -3023,7 +3944,7 @@ async def _allowed_models(ctx: Ctx, baseline_rc_id: str) -> list[dict[str, str]]
     holds the baseline's own model alone. It is never empty there: the
     planner plans arms only on listed models, and an empty list reads as "no
     arm at all"."""
-    if ctx.keep_model and ctx.model_policy is None:
+    if ctx.keep_model and (ctx.model_policy is None or ctx.keep_unpinned):
         # The baseline's pair could not be read at start-up, so nothing is
         # pinned; the planner still gets the baseline's model alone.
         return await _baseline_model_row(ctx, baseline_rc_id)
@@ -3134,17 +4055,147 @@ async def _rc_pair(ctx: Ctx, rc_id: str) -> tuple[str | None, str | None]:
     if rc_id not in ctx._rc_pairs:
         for row in await task_run_configs(ctx):
             ctx._rc_pairs[str(row.get("id"))] = run_config_pair(row)
+            ctx._rc_sub_agent_tools[str(row.get("id"))] = tuple(
+                dict.fromkeys(sub_agent_tool_ids(row.get("run_config_properties")))
+            )
     return ctx._rc_pairs.get(rc_id, (None, None))
 
 
+async def rc_sub_agent_pairs(
+    ctx: Ctx, rc_id: str
+) -> dict[str, tuple[str | None, str | None]]:
+    """tool id -> the (provider, model) of each sub-agent the run config
+    attaches, and of the sub-agents of those, `MAX_USAGE_DEPTH` levels
+    down. (None, None) for a tool whose Kiln task tool or pinned run config
+    is not found: the policy then refuses it. Raises a `KilnError` that is
+    not a 404; nothing read before it is lost from the cache."""
+    await _rc_pair(ctx, rc_id)
+    pairs: dict[str, tuple[str | None, str | None]] = {}
+    level = list(ctx._rc_sub_agent_tools.get(rc_id, ()))
+    for _depth in range(MAX_USAGE_DEPTH):
+        below: list[str] = []
+        for tool_id in level:
+            if tool_id in pairs:
+                continue
+            if tool_id not in ctx._sub_agent_pairs:
+                try:
+                    sub = await read_sub_agent(
+                        ctx.kiln.call, ctx.target.project_id, tool_id
+                    )
+                except KilnAPIError as exc:
+                    if exc.status_code != 404:
+                        raise
+                    sub = None
+                # A tool pins its run config for good, so this never changes.
+                ctx._sub_agent_pairs[tool_id] = sub.pair if sub else (None, None)
+                ctx._sub_agent_children[tool_id] = (
+                    sub_agent_tool_ids(sub.properties) if sub else ()
+                )
+            pairs[tool_id] = ctx._sub_agent_pairs[tool_id]
+            below += ctx._sub_agent_children.get(tool_id, ())
+        level = below
+    return pairs
+
+
 async def policy_refusal(ctx: Ctx, rc_id: str) -> str | None:
-    """None when `rc_id` may be measured and promoted; else why not. The
+    """None when `rc_id` may be measured and promoted; else why not: its
+    model is outside the model policy, or it breaks the tool lock. The
     baseline chain is exempt (`Ctx.policy_exempt_rcs`)."""
-    if ctx.model_policy is None or rc_id in ctx.policy_exempt_rcs:
+    if rc_id in ctx.policy_exempt_rcs:
         return None
-    provider, model = await _rc_pair(ctx, rc_id)
-    refusal = ctx.model_policy.refusal(provider, model)
+    if ctx.model_policy is not None:
+        provider, model = await _rc_pair(ctx, rc_id)
+        refusal = ctx.model_policy.refusal(provider, model)
+        if refusal is not None:
+            return f"rc {rc_id}: {refusal}"
+        # The policy holds for the sub-agents too: a `kiln_task::` tool
+        # sends the task's data to the model of the run config it pins. A
+        # sub-agent that cannot be read is refused, not let through: the
+        # gate and the measurement guard must not die on one read.
+        try:
+            subs = await rc_sub_agent_pairs(ctx, rc_id)
+        except KilnError as exc:
+            return f"rc {rc_id}: its sub-agents could not be read ({repr(exc)[:160]})"
+        for tool_id, pair in subs.items():
+            refusal = ctx.model_policy.refusal(*pair, sub_agent=True)
+            if refusal is not None:
+                return f"rc {rc_id}: sub-agent tool {tool_id}: {refusal}"
+    refusal = await tool_lock_refusal(ctx, rc_id)
     return None if refusal is None else f"rc {rc_id}: {refusal}"
+
+
+async def tool_lock_refusal(ctx: Ctx, rc_id: str) -> str | None:
+    """Why `rc_id` breaks the tool lock, or None. The gateway makes the same
+    check when an agent creates a run config (`Gateway._tool_lock_check`).
+    This one also covers a run config that no gateway of this run created.
+    A run config or a code tool that cannot be read is refused."""
+    lock = ctx.tool_lock
+    if not lock:
+        return None
+    if rc_id in ctx._rc_lock_refusals:
+        return ctx._rc_lock_refusals[rc_id]
+    row = next(
+        (r for r in await task_run_configs(ctx) if str(r.get("id")) == rc_id), None
+    )
+    if row is None:
+        return "the run config was not found, so the tool lock cannot be checked"
+    tools = run_config_tool_ids(row.get("run_config_properties"))
+    refusal = lock.dropped(tools)
+    for tool_id in [] if refusal is not None else lock.new_code_tools(tools):
+        try:
+            tool = await ctx.kiln.call(
+                "GET", f"/api/projects/{ctx.target.project_id}/code_tools/{tool_id}"
+            )
+        except KilnError as exc:
+            return f"code tool {tool_id} could not be read ({exc})"
+        wraps = lock.wraps(tool.get("tool_allowlist") if isinstance(tool, dict) else [])
+        if wraps is not None:
+            refusal = f"code tool {tool_id}: {wraps}"
+            break
+    if refusal is None:
+        refusal = await sub_agent_lock_refusal(
+            ctx.kiln.call, ctx.target.project_id, lock, tools
+        )
+    ctx._rc_lock_refusals[rc_id] = refusal
+    return refusal
+
+
+async def lock_baseline_tools(ctx: Ctx, rc_id: str) -> None:
+    """Write the run's `restrictions.json`, where each gateway process reads
+    the tool lock, with the tools the baseline attaches: a code tool among
+    them is not a new wrapper. A locked tool that the baseline does not
+    attach stops the start: the lock would refuse every candidate."""
+    restrictions = ctx.restrictions
+    if not restrictions:
+        return
+    tools: list[str] = []
+    if restrictions.locked_tools:
+        try:
+            tools = run_config_tool_ids(await _parent_props(ctx, rc_id))
+        except (ProbeSetupError, KilnError) as exc:
+            raise SetupPreconditionError(
+                f"--lock-tool: the tools of the baseline {rc_id} could not be"
+                f" read ({exc}).\nfix: check that Kiln is running, then start"
+                " again."
+            ) from exc
+        missing = [t for t in restrictions.locked_tools if t not in tools]
+        if missing:
+            raise SetupPreconditionError(
+                f"--lock-tool: the baseline {rc_id} does not attach"
+                f" {', '.join(missing)}.\nIts tools: {', '.join(tools) or 'none'}."
+                "\nfix: give each tool id as the run config lists it, or drop"
+                " the flag."
+            )
+    if ctx.run_dir is not None:
+        ctx.tool_lock = write_restrictions(ctx.run_dir, restrictions, tools)
+    else:
+        ctx.tool_lock = ToolLock(restrictions.locked_tools, frozenset(tools))
+    ctx.log.event(
+        "restrictions",
+        statements=restrictions.statements(),
+        limits=restrictions.limits(),
+        locked_tools=list(restrictions.locked_tools),
+    )
 
 
 async def require_policy(ctx: Ctx, rc_id: str) -> None:
@@ -3187,14 +4238,42 @@ async def pin_baseline_model(ctx: Ctx, rc_id: str) -> None:
             KEEP_SOURCE,
             rc_id,
         )
-        return
-    data = keep_policy(provider, model)
+        if not ctx.model_restrictions:
+            return
+        # Nothing is pinned, but the stated restrictions still hold.
+        ctx.keep_unpinned = True
+        data = with_restrictions(
+            open_policy("The stated restrictions."), ctx.model_restrictions
+        )
+    else:
+        # To keep the models is to keep the sub-agents' models too, for the
+        # sub-agents only (`sub_agent_exceptions`).
+        try:
+            subs = await rc_sub_agent_pairs(ctx, rc_id)
+        except KilnError:
+            subs = {}
+        kept = keep_policy(
+            provider, model, [(p, m) for p, m in subs.values() if p and m]
+        )
+        data = with_restrictions(kept, ctx.model_restrictions)
+        if not ctx.model_restrictions:
+            data.pop("restrictions")
     ctx.model_policy = ModelPolicy.from_json(data, source=KEEP_SOURCE)
+    if provider and model and ctx.model_restrictions:
+        refusal = ctx.model_policy.refusal(provider, model)
+        if refusal is not None:
+            raise SetupPreconditionError(
+                f"{KEEP_SOURCE} keeps the task's model, and a stated restriction"
+                f" refuses it: {refusal}.\nfix: let the task move to another"
+                " model (--models any, or a model policy), or change the"
+                " restriction."
+            )
     if ctx.run_dir is not None:
         (ctx.run_dir / "model_policy.json").write_text(
             json.dumps(data, indent=1) + "\n", encoding="utf-8"
         )
-    ctx.log.event("keep_model_pinned", rc_id=rc_id, provider=provider, model=model)
+    if provider and model:
+        ctx.log.event("keep_model_pinned", rc_id=rc_id, provider=provider, model=model)
 
 
 async def _note_baseline_policy(ctx: Ctx, rc_id: str) -> None:
@@ -3216,6 +4295,22 @@ async def _note_baseline_policy(ctx: Ctx, rc_id: str) -> None:
             rc_id,
             refusal,
         )
+    try:
+        subs = await rc_sub_agent_pairs(ctx, rc_id)
+    except KilnError:
+        return
+    for tool_id, pair in subs.items():
+        refusal = ctx.model_policy.refusal(*pair, sub_agent=True)
+        if refusal is not None:
+            reason = f"sub-agent tool {tool_id}: {refusal}"
+            ctx.log.event("baseline_outside_policy", rc_id=rc_id, reason=reason)
+            logger.warning(
+                "the baseline %s attaches a sub-agent outside the model policy"
+                " (%s) — it is measured as the reference; no arm may keep that"
+                " sub-agent",
+                rc_id,
+                reason,
+            )
 
 
 def lever_costs(ctx: Ctx) -> dict[str, LeverCost]:
@@ -3230,6 +4325,117 @@ def lever_costs(ctx: Ctx) -> dict[str, LeverCost]:
         for technique, samples in ctx.build_samples.items()
         if samples
     }
+
+
+async def _external_defects(ctx: Ctx) -> list[ExternalDefect]:
+    """The open defect records, for the planner's input and for the defect
+    guard. Advisory, like `lever_attempts`: a read that fails is logged and
+    gives the records of the last read that worked, never a lost wave.
+
+    Train only: a record of an earlier run can name an item that a later
+    split change made held out. Such ids are taken out, and a record left
+    with no item is left out: its text describes held-out traces."""
+    try:
+        read = await ctx.memory.open_external_defects()
+    except KilnError:
+        ctx.log.event("external_defects_unavailable")
+        return list(ctx.external_defects)
+    heldout = ctx.analyzer.heldout_ids
+    kept = []
+    for defect in read:
+        if heldout and defect.item_ids:
+            items = [i for i in defect.item_ids if i not in heldout]
+            if not items:
+                continue
+            defect = defect.model_copy(
+                update={
+                    "item_ids": items,
+                    "blocked_item_ids": [
+                        i for i in defect.blocked_item_ids if i not in heldout
+                    ],
+                }
+            )
+        kept.append(defect)
+    ctx.external_defects = kept
+    return list(kept)
+
+
+async def _rejected_ideas(ctx: Ctx, wave: int) -> list[RejectedIdea]:
+    """`BatchPlanInput.rejected_ideas`, and the three-failures rule: code
+    counts the failed arms of each idea on each issue from the experiment
+    records (`MemoryWriter.rejected_ideas`), and writes the `dropped_idea`
+    record of an idea that reached the count (`sync_dropped_ideas`), with
+    one `idea_dropped` event, or stamps it lifted after a win
+    (`idea_lifted`). A planned arm on a dropped idea is logged
+    (`_flag_dropped_ideas`), not removed. Advisory like `lever_attempts`: a
+    read or a write that fails is logged and the wave goes on."""
+    try:
+        ideas = await ctx.memory.rejected_ideas()
+    except KilnError:
+        ctx.log.event("rejected_ideas_unavailable")
+        return []
+    try:
+        written, lifted = await ctx.memory.sync_dropped_ideas(ideas)
+    except KilnError as exc:
+        ctx.log.event("memory_write_failed", write="dropped_idea", error=repr(exc))
+        written, lifted = [], []
+    for idea in lifted:
+        ctx.log.event(
+            "idea_lifted",
+            wave=wave,
+            issue_memory_id=idea.issue_memory_id,
+            idea=idea.idea,
+            memory_id=idea.dropped_memory_id,
+            line=(
+                f"idea no longer dropped: {idea.idea} on issue"
+                f" {idea.issue_memory_id}, after a win"
+            ),
+        )
+    for idea in written:
+        ctx.log.event(
+            "idea_dropped",
+            wave=wave,
+            issue_memory_id=idea.issue_memory_id,
+            idea=idea.idea,
+            failures=idea.failures,
+            arms=list(idea.arms),
+            memory_id=idea.dropped_memory_id,
+            line=(
+                f"idea dropped: {idea.idea} on issue {idea.issue_memory_id},"
+                f" after {idea.failures} failed arms"
+            ),
+        )
+    return ideas
+
+
+def _flag_dropped_ideas(
+    ctx: Ctx, plan: BatchPlan, ideas: list[RejectedIdea], wave: int
+) -> None:
+    """One `dropped_idea_planned` event for each planned fix arm whose idea
+    is dropped for its issue. Code does not remove the arm: the key of an
+    idea is coarse (`memory_schema.idea_key`), so the planner keeps the last
+    word, and the wave log shows that it used it. An arm on an existing run
+    config (`existing_rc_id`) is not a new attempt and is not flagged."""
+    dropped = {(i.issue_memory_id, i.idea) for i in ideas if i.dropped}
+    if not dropped:
+        return
+    for item in plan.items:
+        work = getattr(item, "work", None)
+        if not isinstance(work, FixWork) or work.existing_rc_id:
+            continue
+        idea = idea_key(work.technique, work.hypothesis, work.technique_id)
+        if (work.issue_memory_id, idea) in dropped:
+            ctx.log.event(
+                "dropped_idea_planned",
+                wave=wave,
+                item_id=item.id,
+                issue_memory_id=work.issue_memory_id,
+                idea=idea,
+                line=(
+                    f"{item.id}: planned on a dropped idea ({idea} on issue"
+                    f" {work.issue_memory_id})"
+                ),
+            )
 
 
 async def _lever_attempts(ctx: Ctx) -> dict[str, dict[str, int]]:
@@ -3350,6 +4556,8 @@ async def _apply_promotion(
     await _promotion_write(
         ctx, lambda: ctx.memory.promote(decision, winner_label, record)
     )
+    if decision.grounds == "design":
+        ctx.tie_promotions += 1  # the pointer moved: the run's limit counts it
     # (a2) the `val` stats record — the ONLY val-metrics memory write.
     # Same 3-call/20s ladder as every other apply write, but exhaustion LOGS
     # AND CONTINUES rather than propagating: this is reporting, and a
@@ -3377,7 +4585,9 @@ async def _apply_promotion(
     # line instead ("FIXED:" and "still repros" cannot
     # coexist); then the metric-free regression flags for the rest.
     citation = f"{decision.winner_rc_id}, {winner_label}"
-    landed = _landed_issue_ids(winner)
+    # On design grounds (a tie) val confirmed no fix, so no issue is closed:
+    # a false `FIXED:` hides an open issue from every later planner.
+    landed = [] if decision.grounds == "design" else _landed_issue_ids(winner)
     regressed_ids = {r.issue_memory_id for r in decision.regressed_issues}
     for issue_id in landed:
         if issue_id in regressed_ids:
@@ -3471,17 +4681,199 @@ def _rejection_reason(
     """The reason on a candidate's rejection line. Callers pass a decision
     with a winner only after the winner was applied, so the candidates
     left were passed over for it. With no winner, the candidate's own val
-    table gives the reason (`val_rejection_reason`)."""
-    if decision.winner_rc_id is not None:
+    table gives the reason (`val_rejection_reason`). An unverified
+    candidate was never ranked against the winner: its reason is
+    "unverified" either way.
+
+    A winner on a tie (`grounds == "design"`) won only after the evidence
+    step had chosen no winner. So a candidate that was not also "not worse"
+    lost on its own numbers: its table gives the reason, as with no
+    winner. Only a candidate that also passed the tie test was passed over."""
+    table = next((t for t in tables if t.rc_id == candidate.rc_id), None)
+    if table is not None and table.unverified is not None:
+        return ValRejection(ValRejectionKind.UNVERIFIED)
+    if table is not None and _tie_only(table) and not table.tie.not_worse:  # type: ignore[union-attr]
+        # The gain test could not judge it, and the tie test did not keep it
+        # (or did not run): "unverified", as for any candidate this thin.
+        return ValRejection(ValRejectionKind.UNVERIFIED)
+    passed_tie = table is not None and table.tie is not None and table.tie.not_worse
+    if decision.winner_rc_id is not None and (
+        decision.grounds != "design" or passed_tie
+    ):
         return ValRejection(
             ValRejectionKind.PASSED_OVER, promoted_rc_id=decision.winner_rc_id
         )
-    table = next((t for t in tables if t.rc_id == candidate.rc_id), None)
     return val_rejection_reason(
         table,
         _target_eval_ids(candidate),
         judge_gain=not is_efficiency(ctx.objective),
     )
+
+
+# How many gates of one run may find holes in the val evidence of the same
+# rc before code rejects it. Code does not refuse a resubmission of a
+# pooled rc (`FixWork.existing_rc_id`), and a val measurement that fails
+# the same way each time would otherwise bring the rc back to the gate in
+# every wave, each time for a val pass, an analysis and a gate.
+HOLED_GATE_LIMIT = 2
+POOLED_REASON = "val evidence incomplete — stays pooled"
+
+
+def _val_holes(
+    ctx: Ctx, tables: list[CandidateValTable], fill_holed: set[str]
+) -> set[str]:
+    """The rc ids whose val evidence at this gate is incomplete: no verdict
+    is possible on them, so the gate neither promotes nor rejects them.
+
+    - `fill_holed`: the tables `_assemble_val_tables` marked `ineligible` (a
+      fill that failed, a comparison that failed, a score pair with nothing
+      to pair, coverage under the floor), read before the integrity checks.
+    - Under speed and cost: a table whose decisive comparison is missing
+      (`None`: the pass did not measure it) or `incomplete` (too few pairs).
+
+    A candidate the integrity check blocked is not a hole: the block is a
+    verdict with its own stamp (`_record_gate_blocks`). The other
+    `ineligible` marks are verdicts too: `apply_speed_eligibility` on a
+    measured comparison (not clearly better, quality not held)."""
+    holed = fill_holed | _speed_holes(ctx, tables)
+    return holed - {b.rc_id for b in ctx.gate_blocks}
+
+
+def _speed_holes(ctx: Ctx, tables: list[CandidateValTable]) -> set[str]:
+    """Under speed and cost: the rc ids whose decisive comparison is missing
+    (`None`: the pass did not measure it) or `incomplete` (too few pairs).
+    Empty under quality. This hole is never put on a side, so it always
+    counts against the candidate's bound (`_bound_holed_gates`)."""
+    if not is_efficiency(ctx.objective):
+        return set()
+    return {
+        table.rc_id
+        for table in tables
+        if (comparison := decisive(table, ctx.objective)) is None
+        or comparison.incomplete
+    }
+
+
+async def _bound_holed_gates(
+    ctx: Ctx,
+    candidates: list[GateCandidate],
+    counted: set[str],
+    baseline_rc_id: str,
+) -> set[str]:
+    """Count this gate against each candidate in `counted`: the holed
+    candidates, less those whose holes do not count (`_holes_not_counted`).
+    At the `HOLED_GATE_LIMIT`-th counted gate of the run, reject the rc:
+    stamp each of its experiment records from those gates `— REJECTED AT
+    VAL`, with the `val incomplete` reason. At each later counted gate (a
+    rejected rc that comes back), stamp each record that is not stamped yet:
+    the record of this gate, and an earlier record whose write failed. The
+    counted gates need not be consecutive: a complete gate between two holed
+    ones does not reset the count.
+
+    Called once per gate, before the decision, so every path of the gate
+    applies the bound. Returns the rc ids it rejected at this gate: each
+    write landed. An rc with a failed write is not returned, so it stays
+    pooled (`_emit_pooled`), and the next counted gate writes again."""
+    reason = ValRejection(ValRejectionKind.VAL_INCOMPLETE)
+    rejected: set[str] = set()
+    for candidate in candidates:
+        if candidate.rc_id not in counted:
+            continue
+        records = ctx.holed_gates.setdefault(candidate.rc_id, [])
+        records.append(candidate.experiment_memory_id)
+        if len(records) < HOLED_GATE_LIMIT:
+            continue
+        landed = True
+        for exp_mem_id in dict.fromkeys(records):
+            if exp_mem_id in ctx.bound_stamped:
+                continue
+            if await _write_rejection(
+                ctx,
+                GateCandidate(
+                    rc_id=candidate.rc_id,
+                    experiment_memory_id=exp_mem_id,
+                    outcome=candidate.outcome,
+                ),
+                baseline_rc_id,
+                reason,
+            ):
+                ctx.bound_stamped.add(exp_mem_id)
+            else:
+                landed = False
+        if landed:
+            rejected.add(candidate.rc_id)
+    return rejected
+
+
+def _holes_not_counted(
+    ctx: Ctx, baseline_rc_id: str, assembly: ValAssembly
+) -> set[str]:
+    """The holed candidates whose holes do not count against their bound at
+    this gate: those whose holes are all on the baseline side.
+
+    This gate counts against the baseline when the baseline side had a
+    hole. At the `HOLED_GATE_LIMIT`-th such gate of the run for one baseline
+    rc, the gate emits `baseline_val_holes` once. From that gate on,
+    baseline-side holes count against the candidates again, so the
+    candidate's bound applies. Else a baseline whose val fill fails each
+    time would pool every candidate at every gate, with no end."""
+    count = ctx.baseline_holed_gates.get(baseline_rc_id, 0)
+    if assembly.baseline_holed:
+        count += 1
+        ctx.baseline_holed_gates[baseline_rc_id] = count
+        if count == HOLED_GATE_LIMIT:
+            ctx.log.event(
+                "baseline_val_holes",
+                baseline_rc_id=baseline_rc_id,
+                holed_gates=count,
+                line=(
+                    f"gate: the val evidence of baseline {baseline_rc_id} had"
+                    f" holes at {count} gates; from now on, these holes count"
+                    " against the candidates"
+                ),
+            )
+    if count >= HOLED_GATE_LIMIT:
+        return set()
+    return assembly.baseline_side_only
+
+
+def _emit_pooled(ctx: Ctx, pooled: set[str]) -> None:
+    """One `promotion_blocked` event with `pooled=True` for each candidate
+    whose val evidence has holes and that the bound did not reject. The gate
+    did not judge it: it gets no stamp, and it stays pooled for a later
+    wave. RunStatus lists it in the wave's `pooled`."""
+    for rc_id in sorted(pooled):
+        ctx.log.event(
+            "promotion_blocked",
+            winner_rc_id=rc_id,
+            reasons=[POOLED_REASON],
+            pooled=True,
+        )
+
+
+async def _write_rejection(
+    ctx: Ctx, candidate: GateCandidate, baseline_rc_id: str, reason: ValRejection
+) -> bool:
+    """The `— REJECTED AT VAL` stamp and the reason line on one record.
+    True when both writes landed."""
+    exp_mem_id = candidate.experiment_memory_id
+    stamped = await _rejection_write(
+        ctx, lambda i=exp_mem_id: ctx.memory.stamp_rejected(i), "stamp", candidate
+    )
+    noted = await _rejection_write(
+        ctx,
+        lambda i=exp_mem_id: ctx.memory.note_rejection(i, baseline_rc_id, reason),
+        "note",
+        candidate,
+    )
+    if stamped and noted:
+        ctx.log.event(
+            "rejection_recorded",
+            rc_id=candidate.rc_id,
+            exp_mem_id=exp_mem_id,
+            reason=str(reason.kind),
+        )
+    return stamped and noted
 
 
 async def _record_rejections(
@@ -3490,6 +4882,7 @@ async def _record_rejections(
     decision: PromotionDecision,
     baseline_rc_id: str,
     tables: list[CandidateValTable],
+    holed: set[str],
 ) -> None:
     """Write the val-gate rejection onto every candidate the decision passed
     over — code, never an agent. Covers both gate shapes: with no
@@ -3497,6 +4890,12 @@ async def _record_rejections(
     defensive `_apply_promotion` case) likewise leaves every real candidate
     passed over. Candidates that never reached the gate aren't in this list
     and get nothing.
+
+    `holed` (`_val_holes`): the candidates whose val evidence is incomplete.
+    The decision did not judge them, so they get no stamp, no note and no
+    HELD stamp here. The gate already emitted their pooled event
+    (`_emit_pooled`), or the bound already wrote their rejection
+    (`_bound_holed_gates`).
 
     The note carries one code-chosen, metric-free reason
     (`_rejection_reason`). It goes on the candidate's record only: with no
@@ -3516,6 +4915,8 @@ async def _record_rejections(
     blocked = {b.rc_id for b in ctx.gate_blocks}
     for outcome in candidates:
         if outcome.rc_id == decision.winner_rc_id or outcome.rc_id in blocked:
+            continue
+        if outcome.rc_id in holed:
             continue
         exp_mem_id = outcome.experiment_memory_id
         if held_on is not None:
@@ -3541,22 +4942,5 @@ async def _record_rejections(
                     constraint_id=held_on,
                 )
             continue
-        stamped = await _rejection_write(
-            ctx, lambda i=exp_mem_id: ctx.memory.stamp_rejected(i), "stamp", outcome
-        )
         reason = _rejection_reason(ctx, outcome, decision, tables)
-        noted = await _rejection_write(
-            ctx,
-            lambda i=exp_mem_id, r=reason: ctx.memory.note_rejection(
-                i, baseline_rc_id, r
-            ),
-            "note",
-            outcome,
-        )
-        if stamped and noted:
-            ctx.log.event(
-                "rejection_recorded",
-                rc_id=outcome.rc_id,
-                exp_mem_id=exp_mem_id,
-                reason=str(reason.kind),
-            )
+        await _write_rejection(ctx, outcome, baseline_rc_id, reason)

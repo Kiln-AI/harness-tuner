@@ -34,7 +34,7 @@ from kiln_harness_tuner.gateway.trainset import (
     TrainSetError,
     compute,
 )
-from kiln_harness_tuner.kiln import KilnAPIError, KilnError
+from kiln_harness_tuner.kiln import JOB_WAIT_MARGIN_SECS, KilnAPIError, KilnError
 from kiln_harness_tuner.model_catalog import (
     Catalog,
     CatalogModel,
@@ -196,6 +196,13 @@ def _clean(value: Any) -> None:
 
 
 RESULTS = f"{BASE}/evals/e1/eval_config/ec1/run_config/424242100003/results"
+# The guard of a train result reads the run config's tools when a row may
+# have called one (`sub_agents.rc_reach`): these run configs attach none.
+PLAIN_RCS = {
+    ("GET", f"{BASE}/run_configs"): [
+        {"id": rc, "run_config_properties": {}} for rc in ("424242100003", "rc1")
+    ]
+}
 
 
 class TestReads:
@@ -546,6 +553,150 @@ class TestMemory:
         # A refused write leaves no memory line.
         assert not (tmp_path / "run" / gw.MEMORY_FILE).exists()
 
+    # Every role that can write memory. An agent that wrote the `baseline`
+    # record could name its own candidate as the next run's baseline.
+    WRITER_ROLES = sorted(r for r, ops in gw.ROLE_OPS.items() if "memory_create" in ops)
+    UPDATER_ROLES = sorted(
+        r for r, ops in gw.ROLE_OPS.items() if "memory_update" in ops
+    )
+
+    BASELINE = {
+        "id": "m5",
+        "overview": "Baseline: run config 424242100003",
+        "content": "424242100003",
+        "tags": ["baseline", "rc_424242100003"],
+        "scope": f"task::{TASK}",
+    }
+
+    def test_the_writer_roles_are_known(self):
+        # A tripwire: a new role with a memory write must be added here on
+        # purpose, so that its writes are checked by the tests below.
+        assert self.WRITER_ROLES == [
+            "analyze_experiment_results",
+            "batch_plan",
+            "create_experiment_rc",
+            "eval_build",
+            "probe",
+        ]
+        assert "probe" not in self.UPDATER_ROLES
+        assert set(self.UPDATER_ROLES) < set(self.WRITER_ROLES)
+        assert gw.BASELINE_MEMORY_TAG == "baseline"
+
+    @pytest.mark.parametrize("role", WRITER_ROLES)
+    def test_no_role_creates_a_baseline_record(self, tmp_path, role):
+        gateway, kiln = _gateway(tmp_path, {}, role=role)
+        with pytest.raises(gw.GatewayError, match="`baseline` tag.*loop's code only"):
+            _run(
+                gateway,
+                "memory_create",
+                overview="Baseline: run config 424242100099",
+                scope=f"task::{TASK}",
+                tags=["baseline", "rc_424242100099"],
+            )
+        assert not kiln.calls
+        assert not (tmp_path / "run" / gw.MEMORY_FILE).exists()
+
+    def _update_routes(self):
+        return {
+            ("GET", f"/api/projects/{PROJECT}/memories/by_ids"): lambda q, _: [
+                r for r in (self.LESSON, self.BASELINE) if r["id"] in q["ids"]
+            ],
+            ("PATCH", f"/api/projects/{PROJECT}/memories/m9"): self.LESSON,
+            ("PATCH", f"/api/projects/{PROJECT}/memories/m5"): self.BASELINE,
+        }
+
+    @pytest.mark.parametrize("role", UPDATER_ROLES)
+    def test_no_update_adds_the_baseline_tag(self, tmp_path, role):
+        gateway, kiln = _gateway(tmp_path, self._update_routes(), role=role)
+        with pytest.raises(gw.GatewayError, match="`baseline` tag.*loop's code only"):
+            _run(
+                gateway,
+                "memory_update",
+                id="m9",
+                tags=["lesson", "baseline", "rc_424242100099"],
+            )
+        assert not [c for c in kiln.calls if c[0] == "PATCH"]
+        assert not (tmp_path / "run" / gw.MEMORY_FILE).exists()
+
+    @pytest.mark.parametrize("tag", ["val", "baseline", "owner_question"])
+    def test_no_update_adds_a_code_tag(self, tmp_path, tag):
+        # The update path checks the same tags as the create path.
+        gateway, kiln = _gateway(tmp_path, self._update_routes(), role="batch_plan")
+        with pytest.raises(gw.GatewayError, match=f"`{tag}` tag.*loop's code only"):
+            _run(gateway, "memory_update", id="m9", tags=["lesson", tag])
+        assert not [c for c in kiln.calls if c[0] == "PATCH"]
+        assert not (tmp_path / "run" / gw.MEMORY_FILE).exists()
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"tags": ["baseline", "rc_424242100099"]},
+            {"tags": ["lesson"]},
+            {"overview": "Baseline: run config 424242100099"},
+            {"content": "424242100099\n424242100003"},
+        ],
+    )
+    def test_no_update_changes_the_baseline_record(self, tmp_path, change):
+        gateway, kiln = _gateway(tmp_path, self._update_routes(), role="batch_plan")
+        with pytest.raises(gw.GatewayError, match="m5 is the `baseline` record"):
+            _run(gateway, "memory_update", id="m5", **change)
+        assert not [c for c in kiln.calls if c[0] == "PATCH"]
+        assert not (tmp_path / "run" / gw.MEMORY_FILE).exists()
+
+    OWNER_QUESTION = {
+        "id": "m7",
+        "overview": "OPEN: Which rule about refunds wins?",
+        "content": "question: Which rule about refunds wins?",
+        "tags": ["constraint", "owner_question"],
+        "scope": f"task::{TASK}",
+    }
+
+    @pytest.mark.parametrize("role", WRITER_ROLES)
+    def test_no_role_writes_an_owner_answer(self, tmp_path, role):
+        # Each planner reads an owner-question record as the owner's own
+        # guidance, so only the loop's code writes one.
+        gateway, kiln = _gateway(tmp_path, {}, role=role)
+        with pytest.raises(gw.GatewayError, match="`owner_question` tag.*code only"):
+            _run(
+                gateway,
+                "memory_create",
+                overview="Which rule about refunds wins? → The prompt wins",
+                scope=f"task::{TASK}",
+                tags=["constraint", "owner_question"],
+            )
+        assert not kiln.calls
+
+    @pytest.mark.parametrize("change", [{"overview": "Q? → yes"}, {"tags": []}])
+    def test_no_update_changes_an_owner_question(self, tmp_path, change):
+        routes = {
+            ("GET", f"/api/projects/{PROJECT}/memories/by_ids"): lambda q, _: [
+                self.OWNER_QUESTION
+            ],
+            ("PATCH", f"/api/projects/{PROJECT}/memories/m7"): self.OWNER_QUESTION,
+        }
+        gateway, kiln = _gateway(tmp_path, routes, role="batch_plan")
+        with pytest.raises(gw.GatewayError, match="`owner_question` tag.*code only"):
+            _run(gateway, "memory_update", id="m7", **change)
+        assert not [c for c in kiln.calls if c[0] == "PATCH"]
+
+    def test_other_writes_and_rc_tags_still_pass(self, tmp_path):
+        # An `rc_<id>` tag names the baseline's run config only on the
+        # `baseline` record, so other records may carry one.
+        routes = {
+            **self._update_routes(),
+            ("POST", f"/api/projects/{PROJECT}/memories"): self.LESSON,
+        }
+        gateway, kiln = _gateway(tmp_path, routes, role="analyze_experiment_results")
+        _run(
+            gateway,
+            "memory_create",
+            overview="LESSON: x",
+            scope=f"task::{TASK}",
+            tags=["lesson", "rc_424242100099", "baseline_judge_copy"],
+        )
+        _run(gateway, "memory_update", id="m9", tags=["dead_end", "rc_424242100099"])
+        assert [c[0] for c in kiln.calls if c[0] != "GET"] == ["POST", "PATCH"]
+
     LESSON = {
         "id": "m9",
         "overview": "LESSON: a skill file is read only when named",
@@ -601,6 +752,186 @@ class TestMemory:
         assert out["id"] == "m9"
 
 
+def _mode_routes(
+    *, default=None, schema=True, parent=None, model="gemini_3_8_flash"
+) -> dict:
+    """What `create_run_config` reads for its output-mode check: Kiln's
+    default mode for the pair, the task, and the task's run configs."""
+    row = {"id": model, **({"structured_output_mode": default} if default else {})}
+    task = {
+        "id": TASK,
+        **({"output_json_schema": '{"type": "object"}'} if schema else {}),
+    }
+    return {
+        ("GET", "/api/available_models"): [
+            {"provider_id": "gemini_api", "models": [row]}
+        ],
+        ("GET", BASE): task,
+        ("GET", f"{BASE}/run_configs"): [parent] if parent else [],
+    }
+
+
+class TestTheOutputModeOfANewRunConfig:
+    """`create_run_config` and `kiln_harness_tuner.output_modes`."""
+
+    PROPS = {
+        "type": "kiln_agent",
+        "model_provider_name": "gemini_api",
+        "model_name": "gemini_3_8_flash",
+    }
+    PARENT = {
+        "id": "424242100003",
+        "run_config_properties": {
+            "type": "kiln_agent",
+            "model_provider_name": "openai",
+            "model_name": "gpt",
+            "structured_output_mode": "json_schema",
+        },
+    }
+    # The pair of PROPS and no mode: a parent that changes no rule here.
+    PLAIN_PARENT = {"id": "424242100009", "run_config_properties": dict(PROPS)}
+    TOOLS = {"tools_config": {"tools": ["kiln_tool::code::424242300001"]}}
+    # The code tool of TOOLS, for the state-tool check: it allowlists nothing.
+    CODE_TOOL = {
+        ("GET", f"/api/projects/{PROJECT}/code_tools/424242300001"): {
+            "id": "424242300001",
+            "tool_allowlist": [],
+        }
+    }
+
+    def _create(self, tmp_path, props, routes, **fields):
+        sent: dict = {}
+        routes = {**self.CODE_TOOL, **routes}
+        if "provenance" not in fields:
+            # `create_run_config` refuses a request that names no parent.
+            routes[("GET", f"{BASE}/run_configs")] = [self.PLAIN_PARENT]
+            fields["provenance"] = {"derived_from_ids": [self.PLAIN_PARENT["id"]]}
+
+        def create(_query, body):
+            sent.update(body)
+            return {"id": "424242600021", **body}
+
+        gateway, kiln = _gateway(
+            tmp_path, {**routes, ("POST", f"{BASE}/run_configs"): create}
+        )
+        out = _run(
+            gateway,
+            "create_run_config",
+            name="n",
+            run_config_properties=props,
+            **fields,
+        )
+        return out, sent
+
+    def test_a_named_mode_is_sent_as_it_is(self, tmp_path):
+        props = {**self.PROPS, "structured_output_mode": "json_mode"}
+        out, sent = self._create(tmp_path, props, _mode_routes(default="json_schema"))
+        assert sent["run_config_properties"]["structured_output_mode"] == "json_mode"
+        assert out["structured_output_mode"] == "json_mode"
+        # The parent has the same model and provider: this is not a swap.
+        assert out["notes"] == []
+
+    def test_a_mode_left_out_is_the_default_of_the_pair(self, tmp_path):
+        out, sent = self._create(
+            tmp_path, dict(self.PROPS), _mode_routes(default="json_instructions")
+        )
+        assert sent["run_config_properties"]["structured_output_mode"] == (
+            "json_instructions"
+        )
+        (note,) = out["notes"]
+        assert note == (
+            "structured_output_mode was not given: set to json_instructions"
+            " (Kiln's default for the pair)."
+        )
+
+    def test_a_mode_left_out_on_a_swap_with_tools_avoids_a_tool_mode(self, tmp_path):
+        props = {**self.PROPS, **self.TOOLS}
+        out, sent = self._create(
+            tmp_path,
+            props,
+            _mode_routes(default="function_calling", parent=self.PARENT),
+            provenance={"derived_from_ids": [self.PARENT["id"]]},
+        )
+        assert sent["run_config_properties"]["structured_output_mode"] == (
+            "json_instruction_and_object"
+        )
+        assert "sends the schema as a tool" in out["notes"][0]
+
+    def test_a_mode_left_out_with_the_parents_model_is_the_parents_mode(self, tmp_path):
+        """Not a swap: the parent's mode was chosen for this pair."""
+        parent = json.loads(json.dumps(self.PARENT))
+        parent["run_config_properties"].update(
+            model_provider_name="gemini_api",
+            model_name="gemini_3_8_flash",
+            structured_output_mode="json_instructions",
+        )
+        out, sent = self._create(
+            tmp_path,
+            dict(self.PROPS),
+            _mode_routes(default="json_schema", parent=parent),
+            provenance={"derived_from_ids": [parent["id"]]},
+        )
+        assert sent["run_config_properties"]["structured_output_mode"] == (
+            "json_instructions"
+        )
+        assert "the parent's mode" in out["notes"][0]
+
+    def test_a_mode_left_out_with_no_default_is_refused(self, tmp_path):
+        with pytest.raises(gw.GatewayError, match="names no structured_output_mode"):
+            self._create(tmp_path, dict(self.PROPS), _mode_routes())
+
+    def test_a_value_that_is_not_a_mode_is_refused(self, tmp_path):
+        props = {**self.PROPS, "structured_output_mode": "json"}
+        with pytest.raises(gw.GatewayError, match="not a mode of Kiln"):
+            self._create(tmp_path, props, _mode_routes())
+
+    @pytest.mark.parametrize("mode", ["function_calling", "function_calling_weak"])
+    def test_a_tool_mode_on_a_run_config_with_tools_is_refused(self, tmp_path, mode):
+        props = {**self.PROPS, **self.TOOLS, "structured_output_mode": mode}
+        with pytest.raises(gw.GatewayError, match="sends the output schema as a tool"):
+            self._create(tmp_path, props, _mode_routes())
+        # A task with no output schema does not use the mode: no refusal.
+        out, _sent = self._create(tmp_path, props, _mode_routes(schema=False))
+        assert out["structured_output_mode"] == mode
+
+    def test_a_swap_that_keeps_the_parents_mode_gets_a_note(self, tmp_path):
+        props = {**self.PROPS, "structured_output_mode": "json_schema"}
+        out, sent = self._create(
+            tmp_path,
+            props,
+            _mode_routes(default="json_instructions", parent=self.PARENT),
+            provenance={"derived_from_ids": [self.PARENT["id"]]},
+        )
+        # The run config is made as it was asked for: the mode can be the
+        # subject of the experiment.
+        assert sent["run_config_properties"]["structured_output_mode"] == "json_schema"
+        (note,) = out["notes"]
+        assert "keeps the parent's structured_output_mode, json_schema" in note
+        assert "The mode of the new pair is json_instructions" in note
+
+    def test_a_swap_with_the_mode_of_the_new_pair_gets_no_note(self, tmp_path):
+        props = {**self.PROPS, "structured_output_mode": "json_instructions"}
+        out, _sent = self._create(
+            tmp_path,
+            props,
+            _mode_routes(default="json_instructions", parent=self.PARENT),
+            provenance={"derived_from_ids": [self.PARENT["id"]]},
+        )
+        assert out["notes"] == []
+
+    def test_a_read_that_fails_does_not_stop_the_create(self, tmp_path):
+        """The model list and the task are help, not a gate. The run configs
+        are a gate: the parent is read from them (`rc_inherit`)."""
+
+        def down(_query, _body):
+            raise KilnError("server busy")
+
+        routes = {("GET", "/api/available_models"): down, ("GET", BASE): down}
+        props = {**self.PROPS, **self.TOOLS, "structured_output_mode": "json_schema"}
+        out, _sent = self._create(tmp_path, props, routes)
+        assert out["id"] == "424242600021" and out["notes"] == []
+
+
 class TestWrites:
     def test_a_run_config_outside_the_policy_is_refused(self, tmp_path):
         policy = ModelPolicy.from_json(
@@ -633,19 +964,29 @@ class TestWrites:
             sent.update(body)
             return {"id": "424242600020", **body}
 
-        gateway, _ = _gateway(
-            tmp_path, {("POST", f"{BASE}/run_configs"): create}, policy=policy
-        )
         props = {
             "type": "kiln_agent",
             "model_provider_name": "gemini_api",
             "model_name": "gemini_3_8_flash",
+            "structured_output_mode": "json_schema",
         }
+        gateway, _ = _gateway(
+            tmp_path,
+            {
+                **_mode_routes(),
+                ("POST", f"{BASE}/run_configs"): create,
+                ("GET", f"{BASE}/run_configs"): [
+                    {"id": "424242600021", "run_config_properties": props}
+                ],
+            },
+            policy=policy,
+        )
         _run(
             gateway,
             "create_run_config",
             name="gemini 3.8 flash, thinking: low",
             run_config_properties=props,
+            provenance={"derived_from_ids": ["424242600021"]},
         )
         assert sent["name"] == "gemini 3 8 flash thinking low"
 
@@ -710,6 +1051,26 @@ class TestWrites:
         assert job_body["split"] == "train"
         assert job_body["item_ids"] == ["tr1", "tr2"]
         assert out["success"] == 2
+
+    def test_an_eval_job_wait_outlasts_the_default_read_timeout(self, tmp_path):
+        """Kiln holds `POST /api/jobs/wait` for up to the `timeout` in the
+        body. The read timeout of the call must be longer, or the client's
+        default 60 s ends the wait while the job still runs."""
+        routes = {
+            ("GET", f"{BASE}/evals/e1"): {"id": "e1", "current_config_id": "ec1"},
+            ("POST", "/api/jobs/evals/run"): {"job_id": "j1"},
+            ("POST", "/api/jobs/wait"): [
+                {"status": "succeeded", "progress": {"success": 2, "total": 2}}
+            ],
+        }
+        gateway, kiln = _gateway(tmp_path, routes, role="eval_build")
+        _run(gateway, "run_train_eval", eval_id="e1", run_config_id="rc1")
+        wait_body = next(b for m, p, q, b in kiln.calls if p == "/api/jobs/wait")
+        options = kiln.options["/api/jobs/wait"]
+        assert wait_body == {"ids": ["j1"], "timeout": 600.0}
+        assert options["timeout_secs"] == wait_body["timeout"] + JOB_WAIT_MARGIN_SECS
+        assert options["timeout_secs"] > 60.0
+        assert options["retries"] is False
 
     def test_a_code_tool_dry_run_keeps_its_documented_fields(self, tmp_path):
         entry = {
@@ -783,6 +1144,7 @@ class TestWrites:
                 "id": f"424242700{next(counter):03d}"
             },
             ("GET", f"{BASE}/evals/e9"): {"id": "e9", "current_config_id": "ec9"},
+            **PLAIN_RCS,
         }
         gateway, kiln = _gateway(tmp_path, routes, role="eval_build")
         _run(
@@ -834,6 +1196,390 @@ class TestWrites:
             )
 
 
+class TestKilnStateTools:
+    """No code tool allowlist and no new run config gets a tool that reads
+    or writes Kiln's own state. Kiln's memory tools reach the `baseline` and
+    `val` records; a Kiln API tool reaches every endpoint."""
+
+    STATE_TOOLS = [
+        "kiln_tool::memory::save",
+        "kiln_tool::memory::list",
+        "kiln_tool::memory::get",
+        "kiln_tool::memory::update",
+        "kiln_tool::memory::delete",
+        "kiln_tool::memory::summary",
+        "kiln_tool::call_kiln_api",
+        "mcp::local::424242500001::call_kiln_api",
+    ]
+    CODE = "def run(q):\n    return q\n"
+    SCHEMA = {"type": "object", "properties": {"q": {"type": "string"}}}
+    BASELINE_RC = "424242100003"
+
+    def _code_tools(self) -> dict:
+        # ct1 -> ct2 -> a memory tool; ct3 <-> ct4 is a cycle with no state
+        # tool in it.
+        allowlists = {
+            "ct1": ["mcp::remote::424242500002::search", "kiln_tool::code::ct2"],
+            "ct2": ["kiln_tool::memory::update"],
+            "ct3": ["kiln_tool::code::ct4"],
+            "ct4": ["kiln_tool::code::ct3", "mcp::remote::424242500002::search"],
+        }
+        return {
+            ("GET", f"/api/projects/{PROJECT}/code_tools/{i}"): {
+                "id": i,
+                "tool_allowlist": allowed,
+            }
+            for i, allowed in allowlists.items()
+        }
+
+    def _routes(self, baseline_tools=None, baseline_record=True) -> dict:
+        rcs = [
+            {
+                "id": self.BASELINE_RC,
+                "run_config_properties": {
+                    "type": "kiln_agent",
+                    "tools_config": {"tools": baseline_tools or []},
+                },
+            },
+            {
+                "id": "424242100004",
+                "run_config_properties": {
+                    "type": "kiln_agent",
+                    "tools_config": {"tools": ["kiln_tool::memory::update"]},
+                },
+            },
+        ]
+        record = {
+            "id": "m5",
+            "overview": "Baseline",
+            "tags": ["baseline", f"rc_{self.BASELINE_RC}"],
+            "scope": f"task::{TASK}",
+        }
+
+        def memories(query, _body):
+            assert query["tags"] == ["baseline"]
+            assert query["scope"] == f"task::{TASK}"
+            listings = [record] if baseline_record else []
+            return {"listings": listings, "matched": len(listings), "remaining": 0}
+
+        return {
+            **self._code_tools(),
+            # The reads of the output-mode check: no default mode, a task
+            # with no output schema.
+            ("GET", "/api/available_models"): [],
+            ("GET", BASE): {"id": TASK},
+            ("GET", f"/api/projects/{PROJECT}/memories"): memories,
+            ("GET", f"{BASE}/run_configs"): rcs,
+            ("POST", f"{BASE}/run_configs"): lambda _q, body: {"id": "424242600030"},
+            ("POST", f"/api/projects/{PROJECT}/code_tools"): {"id": "ct9"},
+            ("POST", f"/api/projects/{PROJECT}/test_code_tool"): {"result": "ok"},
+        }
+
+    def _writes(self, kiln) -> list[tuple[str, str]]:
+        return [(c[0], c[1]) for c in kiln.calls if c[0] != "GET"]
+
+    def _test_args(self, allowlist):
+        return {
+            "tool_function_name": "f",
+            "parameters_schema": self.SCHEMA,
+            "code": self.CODE,
+            "tool_allowlist": allowlist,
+            "params": {"q": "x"},
+        }
+
+    def _create_args(self, allowlist):
+        return {
+            "name": "wrapper",
+            "tool_function_name": "f",
+            "tool_description": "a wrapper",
+            "parameters_schema": self.SCHEMA,
+            "code": self.CODE,
+            "tool_allowlist": allowlist,
+        }
+
+    def _rc_args(self, tools):
+        # A new run config names its parent: the gateway reads the parent's
+        # properties before it checks the tools.
+        props = {
+            "type": "kiln_agent",
+            "tools_config": {"tools": tools},
+            "structured_output_mode": "json_instructions",
+        }
+        return {
+            "name": "candidate",
+            "run_config_properties": props,
+            "provenance": {"derived_from_ids": [self.BASELINE_RC]},
+        }
+
+    @pytest.mark.parametrize("tool", STATE_TOOLS)
+    @pytest.mark.parametrize("op", ["test_code_tool", "create_code_tool"])
+    def test_a_code_tool_never_allowlists_a_state_tool(self, tmp_path, op, tool):
+        # Even when the baseline run config has the tool: a code tool runs
+        # the agent's own code.
+        gateway, kiln = _gateway(tmp_path, self._routes(baseline_tools=[tool]))
+        args = self._create_args if op == "create_code_tool" else self._test_args
+        with pytest.raises(gw.GatewayError, match="cannot allowlist") as refused:
+            _run(gateway, op, **args(["mcp::remote::424242500002::search", tool]))
+        assert tool in str(refused.value)
+        assert self._writes(kiln) == []
+
+    @pytest.mark.parametrize("op", ["test_code_tool", "create_code_tool"])
+    def test_a_nested_code_tool_is_followed(self, tmp_path, op):
+        gateway, kiln = _gateway(tmp_path, self._routes())
+        args = self._create_args if op == "create_code_tool" else self._test_args
+        with pytest.raises(gw.GatewayError, match="cannot allowlist") as refused:
+            _run(gateway, op, **args(["kiln_tool::code::ct1"]))
+        assert (
+            "kiln_tool::code::ct1 -> kiln_tool::code::ct2 -> kiln_tool::memory::update"
+            in str(refused.value)
+        )
+        assert self._writes(kiln) == []
+
+    @pytest.mark.parametrize("op", ["test_code_tool", "create_code_tool"])
+    def test_subject_tools_still_pass(self, tmp_path, op):
+        gateway, kiln = _gateway(tmp_path, self._routes())
+        args = self._create_args if op == "create_code_tool" else self._test_args
+        allowlist = [
+            "mcp::remote::424242500002::search",
+            "kiln_tool::code::ct3",  # a cycle, with no state tool in it
+            "kiln_tool::rag::424242500003",
+        ]
+        _run(gateway, op, **args(allowlist))
+        assert len(self._writes(kiln)) == 1
+        # For a code tool the baseline is not read: only the nested code
+        # tools are, each one once.
+        reads = {c[1] for c in kiln.calls if c[0] == "GET"}
+        assert reads == {
+            f"/api/projects/{PROJECT}/code_tools/ct3",
+            f"/api/projects/{PROJECT}/code_tools/ct4",
+        }
+
+    @pytest.mark.parametrize("tool", STATE_TOOLS)
+    def test_a_run_config_never_adds_a_state_tool(self, tmp_path, tool):
+        gateway, kiln = _gateway(tmp_path, self._routes())
+        with pytest.raises(gw.GatewayError, match="cannot add") as refused:
+            _run(gateway, "create_run_config", **self._rc_args([tool]))
+        assert tool in str(refused.value)
+        assert f"baseline run config {self.BASELINE_RC} does not have" in str(
+            refused.value
+        )
+        assert self._writes(kiln) == []
+
+    def test_a_run_config_never_adds_a_code_tool_that_reaches_one(self, tmp_path):
+        gateway, kiln = _gateway(tmp_path, self._routes())
+        with pytest.raises(gw.GatewayError, match="cannot add") as refused:
+            _run(
+                gateway, "create_run_config", **self._rc_args(["kiln_tool::code::ct1"])
+            )
+        assert "kiln_tool::code::ct2 -> kiln_tool::memory::update" in str(refused.value)
+        assert self._writes(kiln) == []
+
+    def test_a_run_config_keeps_the_state_tools_of_its_baseline(self, tmp_path):
+        # The subject agent may use Kiln memory by design. A candidate keeps
+        # what its baseline has, and adds nothing more of the kind.
+        kept = ["kiln_tool::memory::list", "kiln_tool::memory::save"]
+        baseline = [*kept, "kiln_tool::code::ct1"]
+        gateway, kiln = _gateway(tmp_path, self._routes(baseline_tools=baseline))
+        _run(
+            gateway,
+            "create_run_config",
+            **self._rc_args([*kept, "kiln_tool::code::ct1", "kiln_tool::code::ct3"]),
+        )
+        assert self._writes(kiln) == [("POST", f"{BASE}/run_configs")]
+        with pytest.raises(gw.GatewayError, match="cannot add") as refused:
+            _run(
+                gateway,
+                "create_run_config",
+                **self._rc_args([*kept, "kiln_tool::memory::update"]),
+            )
+        assert "kiln_tool::memory::list" not in str(refused.value)
+        assert "kiln_tool::memory::update" in str(refused.value)
+        assert len(self._writes(kiln)) == 1
+
+    def test_another_run_config_does_not_count_as_the_baseline(self, tmp_path):
+        # 424242100004 has the tool, but the `baseline` record names
+        # 424242100003.
+        gateway, kiln = _gateway(tmp_path, self._routes())
+        with pytest.raises(gw.GatewayError, match="cannot add"):
+            _run(
+                gateway,
+                "create_run_config",
+                **self._rc_args(["kiln_tool::memory::update"]),
+            )
+        assert self._writes(kiln) == []
+
+    def test_with_no_baseline_record_every_state_tool_is_refused(self, tmp_path):
+        gateway, kiln = _gateway(
+            tmp_path,
+            self._routes(
+                baseline_tools=["kiln_tool::memory::list"], baseline_record=False
+            ),
+        )
+        with pytest.raises(gw.GatewayError, match="no baseline run config"):
+            _run(
+                gateway,
+                "create_run_config",
+                **self._rc_args(["kiln_tool::memory::list"]),
+            )
+        assert self._writes(kiln) == []
+
+    def test_a_cycle_does_not_hide_a_path(self, tmp_path):
+        # ca -> cb -> ca, and ca -> a memory tool. cb reaches the memory
+        # tool through ca, whichever of them is checked first.
+        routes = {
+            ("GET", f"/api/projects/{PROJECT}/code_tools/ca"): {
+                "tool_allowlist": ["kiln_tool::code::cb", "kiln_tool::memory::get"]
+            },
+            ("GET", f"/api/projects/{PROJECT}/code_tools/cb"): {
+                "tool_allowlist": ["kiln_tool::code::ca"]
+            },
+        }
+        gateway, kiln = _gateway(tmp_path, routes)
+        found = asyncio.run(
+            gateway._state_tools(["kiln_tool::code::ca", "kiln_tool::code::cb"])
+        )
+        assert found == {
+            "kiln_tool::code::ca": ["kiln_tool::code::ca", "kiln_tool::memory::get"],
+            "kiln_tool::code::cb": [
+                "kiln_tool::code::cb",
+                "kiln_tool::code::ca",
+                "kiln_tool::memory::get",
+            ],
+        }
+        # Each code tool is read once.
+        assert len(kiln.calls) == 2
+
+    SUB_TASK = "424242783099"
+
+    def _task_tool_routes(self, tools_by_server: dict[str, list[str]]) -> dict:
+        """One Kiln task tool per server id. Each calls `SUB_TASK` with its
+        own run config, `rc_<server id>`, which holds the given tools."""
+        routes: dict = {
+            ("GET", f"/api/projects/{PROJECT}/tasks/{self.SUB_TASK}/run_configs"): [
+                {
+                    "id": f"rc_{server}",
+                    "run_config_properties": {
+                        "type": "kiln_agent",
+                        "tools_config": {"tools": tools},
+                    },
+                }
+                for server, tools in tools_by_server.items()
+            ]
+        }
+        for server in tools_by_server:
+            routes[("GET", f"/api/projects/{PROJECT}/tool_servers/{server}/config")] = {
+                "id": server,
+                "type": "kiln_task",
+                "properties": {
+                    "task_id": self.SUB_TASK,
+                    "run_config_id": f"rc_{server}",
+                },
+            }
+        return routes
+
+    @pytest.mark.parametrize(
+        "op", ["test_code_tool", "create_code_tool", "create_run_config"]
+    )
+    def test_a_kiln_task_tool_is_followed(self, tmp_path, op):
+        # s1's run config has a memory tool. s2's run config has a code tool
+        # that reaches one (ct1 -> ct2). The called task's agent can call
+        # them, so both task tools are refused.
+        routes = {
+            **self._routes(),
+            **self._task_tool_routes(
+                {
+                    "s1": [
+                        "mcp::remote::424242500002::search",
+                        "kiln_tool::memory::save",
+                    ],
+                    "s2": ["kiln_tool::code::ct1"],
+                }
+            ),
+        }
+        gateway, kiln = _gateway(tmp_path, routes)
+        tools = ["kiln_task::s1", "kiln_task::s2"]
+        args = {
+            "test_code_tool": self._test_args,
+            "create_code_tool": self._create_args,
+            "create_run_config": self._rc_args,
+        }[op]
+        with pytest.raises(gw.GatewayError, match="Kiln task tool") as refused:
+            _run(gateway, op, **args(tools))
+        assert "kiln_task::s1 -> kiln_tool::memory::save" in str(refused.value)
+        assert (
+            "kiln_task::s2 -> kiln_tool::code::ct1 -> kiln_tool::code::ct2"
+            " -> kiln_tool::memory::update" in str(refused.value)
+        )
+        assert self._writes(kiln) == []
+
+    def test_a_kiln_task_tool_with_no_state_tool_passes(self, tmp_path):
+        # s3 and s4 call each other (a cycle), and neither reaches a state
+        # tool. s5 has no run config: it reaches nothing. s6 is not a Kiln
+        # task tool.
+        routes = {
+            **self._routes(),
+            **self._task_tool_routes(
+                {
+                    "s3": ["kiln_task::s4", "kiln_tool::code::ct3"],
+                    "s4": ["kiln_task::s3"],
+                }
+            ),
+            ("GET", f"/api/projects/{PROJECT}/tool_servers/s5/config"): {
+                "type": "kiln_task",
+                "properties": {"task_id": self.SUB_TASK, "run_config_id": "gone"},
+            },
+            ("GET", f"/api/projects/{PROJECT}/tool_servers/s6/config"): {
+                "type": "remote_mcp",
+                "properties": {},
+            },
+        }
+        gateway, kiln = _gateway(tmp_path, routes)
+        tools = ["kiln_task::s3", "kiln_task::s5", "kiln_task::s6"]
+        _run(gateway, "create_code_tool", **self._create_args(tools))
+        _run(gateway, "create_run_config", **self._rc_args(["kiln_task::s3"]))
+        assert self._writes(kiln) == [
+            ("POST", f"/api/projects/{PROJECT}/code_tools"),
+            ("POST", f"{BASE}/run_configs"),
+        ]
+        # On a run config, a `kiln_task::` tool is a sub-agent, and the
+        # sub-agent check refuses one that cannot run: s5's run config is
+        # gone, and s6 is not a Kiln task tool.
+        for broken, why in (
+            ("kiln_task::s5", "was not found"),
+            ("kiln_task::s6", "not a Kiln task tool"),
+        ):
+            with pytest.raises(gw.GatewayError, match=why):
+                _run(gateway, "create_run_config", **self._rc_args([broken]))
+        assert len(self._writes(kiln)) == 2
+
+    def test_a_run_config_keeps_the_kiln_task_tool_of_its_baseline(self, tmp_path):
+        # The baseline has s1, which reaches a memory tool: a candidate may
+        # keep it. A code tool may not allowlist it.
+        routes = {
+            **self._routes(baseline_tools=["kiln_task::s1"]),
+            **self._task_tool_routes({"s1": ["kiln_tool::memory::save"]}),
+        }
+        gateway, kiln = _gateway(tmp_path, routes)
+        _run(gateway, "create_run_config", **self._rc_args(["kiln_task::s1"]))
+        assert self._writes(kiln) == [("POST", f"{BASE}/run_configs")]
+        with pytest.raises(gw.GatewayError, match="cannot allowlist"):
+            _run(gateway, "create_code_tool", **self._create_args(["kiln_task::s1"]))
+        assert len(self._writes(kiln)) == 1
+
+    def test_a_run_config_with_no_state_tool_reads_no_baseline(self, tmp_path):
+        gateway, kiln = _gateway(tmp_path, self._routes())
+        _run(
+            gateway,
+            "create_run_config",
+            **self._rc_args(
+                ["mcp::remote::424242500002::search", "kiln_tool::code::ct3"]
+            ),
+        )
+        assert self._writes(kiln) == [("POST", f"{BASE}/run_configs")]
+        paths = {c[1] for c in kiln.calls}
+        assert f"/api/projects/{PROJECT}/memories" not in paths
+
+
 class TestDocumentedShapes:
     """Each answer keeps the documented fields its role needs (the vendored
     API docs), and each request sends only documented fields."""
@@ -881,6 +1627,7 @@ class TestDocumentedShapes:
 
     def test_skips_and_failures_say_why(self, tmp_path):
         routes = {
+            **PLAIN_RCS,
             ("GET", f"{BASE}/evals/e1"): {"id": "e1", "current_config_id": "ec1"},
             ("GET", RESULTS): {
                 "results": [
@@ -1546,6 +2293,7 @@ class TestTraceFiles:
         return {
             ("GET", f"{BASE}/evals/e1"): {"id": "e1", "current_config_id": "ec1"},
             ("GET", RESULTS): {"results": rows},
+            **PLAIN_RCS,
         }
 
     def _rows(self) -> list[dict]:
@@ -1743,6 +2491,7 @@ class TestTheAnswerCap:
         routes = {
             ("GET", f"{BASE}/evals/e1"): {"id": "e1", "current_config_id": "ec1"},
             ("GET", RESULTS): {"results": rows},
+            **PLAIN_RCS,
         }
         gateway, _ = _gateway(tmp_path, routes)
         args = {"eval_id": "e1", "run_config_id": "424242100003"}
@@ -1827,3 +2576,673 @@ def test_a_tool_answer_is_text_only(tmp_path):
     result = asyncio.run(server.call_tool("ping", {}))
     assert [type(part).__name__ for part in result] == ["TextContent"]
     assert json.loads(result[0].text) == {"ok": True}
+
+
+# ------------------------------------------------------------ sub-agents
+
+SUB_TASK = "424242700001"
+SUB_RC = "424242700002"
+SUB_SERVER = "424242700003"
+SUB_TOOL = f"kiln_task::{SUB_SERVER}"
+P = f"/api/projects/{PROJECT}"
+SUB_PROPS = {
+    "model_name": "gpt-test",
+    "model_provider_name": "openai",
+    "structured_output_mode": "json_schema",
+}
+
+
+def _sub_agent_routes(sent: dict[str, Any]) -> dict:
+    """The three creates of `create_sub_agent`; `sent` gets each body."""
+
+    def create(kind: str, record_id: str):
+        def route(_query, body):
+            sent[kind] = body
+            return {"id": record_id, **body}
+
+        return route
+
+    return {
+        ("POST", f"{P}/tasks"): create("task", SUB_TASK),
+        ("POST", f"{P}/tasks/{SUB_TASK}/run_configs"): create("run_config", SUB_RC),
+        ("POST", f"{P}/kiln_task_tool"): create("tool", SUB_SERVER),
+        # The reads of the checks: Kiln's model list (the output mode), and
+        # the code tool `c1` (whether it reaches Kiln's own state).
+        ("GET", "/api/available_models"): [],
+        ("GET", f"{P}/code_tools/c1"): {"id": "c1", "tool_allowlist": []},
+    }
+
+
+SUB_PARENT = "424242700050"
+
+
+def _parent_routes() -> dict:
+    """What `create_run_config` reads besides the sub-agents: the parent
+    that `provenance.derived_from_ids` names, Kiln's model list, the task,
+    and the code tool `c1`."""
+    return {
+        ("GET", f"{BASE}/run_configs"): [
+            {
+                "id": SUB_PARENT,
+                "run_config_properties": {
+                    "type": "kiln_agent",
+                    "model_provider_name": "openai",
+                    "model_name": "gpt-test",
+                    "structured_output_mode": "json_schema",
+                },
+            }
+        ],
+        ("GET", "/api/available_models"): [],
+        ("GET", BASE): {"id": TASK},
+        ("GET", f"{P}/code_tools/c1"): {"id": "c1", "tool_allowlist": []},
+    }
+
+
+def _sub_agent_args(**overrides: Any) -> dict:
+    return {
+        "name": "Manifest reader",
+        "tool_name": "read_manifest",
+        "tool_description": "Read one manifest and return its counts.",
+        "instruction": "You read a freight manifest and return its counts.",
+        "run_config_properties": dict(SUB_PROPS),
+        **overrides,
+    }
+
+
+def _attached_sub_agent(provider: str = "openai", task_id: str = SUB_TASK) -> dict:
+    """The reads behind a `kiln_task::` tool a run config attaches."""
+    return {
+        ("GET", f"{P}/tool_servers/{SUB_SERVER}/config"): {
+            "id": SUB_SERVER,
+            "type": "kiln_task",
+            "properties": {
+                "name": "read_manifest",
+                "description": "Read one manifest.",
+                "task_id": task_id,
+                "run_config_id": SUB_RC,
+            },
+        },
+        ("GET", f"{P}/tasks/{task_id}"): {"id": task_id, "instruction": "x"},
+        ("GET", f"{P}/tasks/{task_id}/run_configs"): [
+            {
+                "id": SUB_RC,
+                "run_config_properties": {
+                    "model_name": "m",
+                    "model_provider_name": provider,
+                },
+            }
+        ],
+    }
+
+
+OPENAI_ONLY = {"allow": [{"provider": "openai", "model": "*"}]}
+
+
+class TestSubAgents:
+    def test_a_sub_agent_is_a_task_a_run_config_and_a_tool(self, tmp_path):
+        sent: dict[str, Any] = {}
+        gateway, kiln = _gateway(tmp_path, _sub_agent_routes(sent))
+        out = _run(
+            gateway,
+            "create_sub_agent",
+            **_sub_agent_args(
+                description="Reads manifests.",
+                output_json_schema={
+                    "type": "object",
+                    "properties": {"pallets": {"type": "integer"}},
+                },
+                provenance={"origin": "agent", "notes": "why"},
+            ),
+        )
+
+        assert out["tool_id"] == SUB_TOOL
+        assert (out["task_id"], out["run_config_id"]) == (SUB_TASK, SUB_RC)
+        assert (out["model_provider_name"], out["model_name"]) == ("openai", "gpt-test")
+        # The task: single-turn, the instruction as its prompt, the schemas
+        # as JSON text, and a description that says where it comes from.
+        task = sent["task"]
+        assert task["instruction"].startswith("You read a freight manifest")
+        assert task["turn_mode"] == "single_turn"
+        assert json.loads(task["output_json_schema"])["properties"] == {
+            "pallets": {"type": "integer"}
+        }
+        assert "input_json_schema" not in task
+        assert task["description"].startswith("Reads manifests.")
+        assert f"Sub-agent of task {TASK}" in task["description"]
+        # The run config: on the NEW task, with a prompt that sends the
+        # instruction, and the provenance.
+        rc = sent["run_config"]
+        assert rc["run_config_properties"]["prompt_id"] == "simple_prompt_builder"
+        assert rc["run_config_properties"]["type"] == "kiln_agent"
+        assert rc["provenance"] == {"origin": "agent", "notes": "why"}
+        # The tool pins that task and that run config.
+        assert sent["tool"] == {
+            "name": "read_manifest",
+            "description": "Read one manifest and return its counts.",
+            "task_id": SUB_TASK,
+            "run_config_id": SUB_RC,
+            "is_archived": False,
+        }
+        # Nothing of the subject task was written.
+        assert not [p for m, p, *_ in kiln.calls if m == "POST" and BASE in p]
+
+    def test_what_it_created_is_in_the_runs_registry(self, tmp_path):
+        from kiln_harness_tuner.sub_agents import CreatedSubAgent, created_sub_agents
+
+        gateway, _ = _gateway(tmp_path, _sub_agent_routes({}))
+        _run(gateway, "create_sub_agent", **_sub_agent_args())
+        assert created_sub_agents(tmp_path / "run") == [
+            CreatedSubAgent(SUB_TASK, SUB_RC, SUB_TOOL)
+        ]
+        # No registry key can be taken for a train record's id.
+        assert gateway.s.created_train() == set()
+        assert all(":" in key for key in gateway.s.created)
+
+    def test_a_model_outside_the_policy_is_refused_before_any_write(self, tmp_path):
+        policy = ModelPolicy.from_json(OPENAI_ONLY)
+        gateway, kiln = _gateway(tmp_path, _sub_agent_routes({}), policy=policy)
+        props = {**SUB_PROPS, "model_provider_name": "groq", "model_name": "kimi"}
+        with pytest.raises(gw.GatewayError, match="outside the model policy"):
+            _run(
+                gateway,
+                "create_sub_agent",
+                **_sub_agent_args(run_config_properties=props),
+            )
+        assert kiln.calls == []
+        _run(gateway, "create_sub_agent", **_sub_agent_args())  # inside: allowed
+
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            "kiln_task::424242700009",
+            "kiln_tool::call_kiln_api",
+            "kiln_tool::memory::search",
+        ],
+    )
+    def test_a_sub_agent_gets_no_sub_agent_and_no_way_into_kiln(self, tmp_path, tool):
+        gateway, kiln = _gateway(tmp_path, _sub_agent_routes({}))
+        props = {**SUB_PROPS, "tools_config": {"tools": ["kiln_tool::code::c1", tool]}}
+        with pytest.raises(gw.GatewayError, match="cannot attach"):
+            _run(
+                gateway,
+                "create_sub_agent",
+                **_sub_agent_args(run_config_properties=props),
+            )
+        # Refused before any write; a code tool's record may be read.
+        assert not [m for m, *_ in kiln.calls if m == "POST"]
+
+    def test_a_code_tool_that_reaches_kiln_state_is_refused(self, tmp_path):
+        """The check of the state tools follows a code tool's allowlist, as
+        for the subject (`_state_tools`)."""
+        routes = _sub_agent_routes({})
+        routes[("GET", f"{P}/code_tools/c1")] = {
+            "id": "c1",
+            "tool_allowlist": ["kiln_tool::call_kiln_api"],
+        }
+        gateway, kiln = _gateway(tmp_path, routes)
+        props = {**SUB_PROPS, "tools_config": {"tools": ["kiln_tool::code::c1"]}}
+        with pytest.raises(gw.GatewayError, match="kiln_tool::code::c1 -> "):
+            _run(
+                gateway,
+                "create_sub_agent",
+                **_sub_agent_args(run_config_properties=props),
+            )
+        assert not [m for m, *_ in kiln.calls if m == "POST"]
+
+    def test_a_sub_agent_follows_the_output_mode_rules(self, tmp_path):
+        """No mode given: Kiln's default for the pair is set. A mode that
+        sends the schema as a tool, with a tool attached and an output
+        schema, is refused before any write."""
+        sent: dict[str, Any] = {}
+        routes = _sub_agent_routes(sent)
+        routes[("GET", "/api/available_models")] = [
+            {
+                "provider_id": "openai",
+                "models": [{"id": "gpt-test", "structured_output_mode": "json_schema"}],
+            }
+        ]
+        gateway, kiln = _gateway(tmp_path, routes)
+        props = {k: v for k, v in SUB_PROPS.items() if k != "structured_output_mode"}
+        out = _run(
+            gateway, "create_sub_agent", **_sub_agent_args(run_config_properties=props)
+        )
+        mode = sent["run_config"]["run_config_properties"]["structured_output_mode"]
+        assert mode == "json_schema" and "set to json_schema" in out["note"]
+
+        schema = {"type": "object", "properties": {"n": {"type": "integer"}}}
+        tool_props = {
+            **SUB_PROPS,
+            "structured_output_mode": "function_calling",
+            "tools_config": {"tools": ["kiln_tool::code::c1"]},
+        }
+        kiln.calls.clear()
+        with pytest.raises(gw.GatewayError, match="sends the output schema as a tool"):
+            _run(
+                gateway,
+                "create_sub_agent",
+                **_sub_agent_args(
+                    run_config_properties=tool_props, output_json_schema=schema
+                ),
+            )
+        assert not [m for m, *_ in kiln.calls if m == "POST"]
+
+    def test_a_sub_agent_of_a_restricted_model_is_refused(self, tmp_path):
+        """The owner's restrictions hold for a sub-agent's model too."""
+        policy = ModelPolicy.from_json(
+            {
+                "allow": [{"provider": "*", "model": "*"}],
+                "restrictions": [
+                    {
+                        "name": "eu",
+                        "statement": "Only OpenAI.",
+                        "allow": [{"provider": "openai", "model": "*"}],
+                    }
+                ],
+            }
+        )
+        gateway, kiln = _gateway(tmp_path, _sub_agent_routes({}), policy=policy)
+        props = {**SUB_PROPS, "model_provider_name": "groq", "model_name": "kimi"}
+        with pytest.raises(gw.GatewayError, match="restriction 'Only OpenAI.'"):
+            _run(
+                gateway,
+                "create_sub_agent",
+                **_sub_agent_args(run_config_properties=props),
+            )
+        assert kiln.calls == []
+
+    def test_a_sub_agent_can_have_tools_of_its_own(self, tmp_path):
+        sent: dict[str, Any] = {}
+        gateway, _ = _gateway(tmp_path, _sub_agent_routes(sent))
+        # An OpenEnv tool too: the route of a drive reads the sub-agent's
+        # tools, so such a run config is driven as an eval job.
+        tools = {
+            "tools": [
+                "kiln_tool::code::c1",
+                "mcp::remote::m1::search",
+                "kiln_tool::openenv::424242700008::read_scenario",
+            ]
+        }
+        props = {**SUB_PROPS, "tools_config": tools}
+        _run(
+            gateway, "create_sub_agent", **_sub_agent_args(run_config_properties=props)
+        )
+        assert sent["run_config"]["run_config_properties"]["tools_config"] == tools
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"tool_name": "ReadManifest"},
+            {"tool_name": "read_manifest_"},
+            {"tool_name": "read__manifest"},
+            {"tool_name": "9lives"},
+            {"tool_description": "x" * 129},
+            {"instruction": ""},
+            {"input_json_schema": {"type": "string"}},
+            {"output_json_schema": {"type": "object"}},
+            {"task_id": TASK},
+        ],
+    )
+    def test_what_kiln_would_refuse_never_reaches_kiln(self, tmp_path, bad):
+        gateway, kiln = _gateway(tmp_path, _sub_agent_routes({}))
+        with pytest.raises(ValueError):
+            _run(gateway, "create_sub_agent", **_sub_agent_args(**bad))
+        assert kiln.calls == []
+
+    def test_a_create_that_fails_half_way_names_what_it_left(self, tmp_path):
+        from kiln_harness_tuner.sub_agents import CreatedSubAgent, created_sub_agents
+
+        routes = _sub_agent_routes({})
+
+        def refuse(_query, _body):
+            raise KilnAPIError("POST", "x", 422, {"detail": "bad output mode"})
+
+        routes[("POST", f"{P}/tasks/{SUB_TASK}/run_configs")] = refuse
+        gateway, _ = _gateway(tmp_path, routes)
+        with pytest.raises(gw.GatewayError) as err:
+            _run(gateway, "create_sub_agent", **_sub_agent_args())
+        assert f"the sub-agent's task {SUB_TASK} exists" in str(err.value)
+        assert "bad output mode" in str(err.value)
+        assert created_sub_agents(tmp_path / "run") == [CreatedSubAgent(SUB_TASK)]
+
+    @pytest.mark.parametrize(
+        "prompt_id", ["few_shot_prompt_builder", "repairs_prompt_builder"]
+    )
+    def test_a_prompt_built_from_stored_runs_is_refused(self, tmp_path, prompt_id):
+        gateway, kiln = _gateway(tmp_path, _sub_agent_routes({}))
+        props = {**SUB_PROPS, "prompt_id": prompt_id}
+        with pytest.raises(gw.GatewayError, match="stored runs"):
+            _run(
+                gateway,
+                "create_sub_agent",
+                **_sub_agent_args(run_config_properties=props),
+            )
+        assert kiln.calls == []
+
+    def test_an_input_transform_is_refused_and_nothing_is_carried(self, tmp_path):
+        sent: dict[str, Any] = {}
+        gateway, kiln = _gateway(tmp_path, _sub_agent_routes(sent))
+        transform = {"type": "jinja", "template": "Q: {{ input.question }}"}
+        props = {**SUB_PROPS, "input_transform": transform}
+        with pytest.raises(gw.GatewayError, match="cannot set input_transform"):
+            _run(
+                gateway,
+                "create_sub_agent",
+                **_sub_agent_args(run_config_properties=props),
+            )
+        assert kiln.calls == []
+        # With no transform in the request, the sub-agent's run config has
+        # none: nothing is carried from a run config of the subject task.
+        _run(gateway, "create_sub_agent", **_sub_agent_args())
+        assert "input_transform" not in sent["run_config"]["run_config_properties"]
+
+    def test_a_sub_agent_of_a_sub_agent_outside_the_policy_is_refused(self, tmp_path):
+        routes = {
+            **_attached_sub_agent("openai"),
+            ("GET", f"{P}/tool_servers/inner/config"): {
+                "id": "inner",
+                "type": "kiln_task",
+                "properties": {"task_id": "424242700011", "run_config_id": "rc_in"},
+            },
+            ("GET", f"{P}/tasks/424242700011"): {"id": "424242700011"},
+            ("GET", f"{P}/tasks/424242700011/run_configs"): [
+                {
+                    "id": "rc_in",
+                    "run_config_properties": {
+                        "model_name": "kimi",
+                        "model_provider_name": "groq",
+                    },
+                }
+            ],
+        }
+        rcs = routes[("GET", f"{P}/tasks/{SUB_TASK}/run_configs")]
+        rcs[0]["run_config_properties"]["tools_config"] = {
+            "tools": ["kiln_task::inner"]
+        }
+        policy = ModelPolicy.from_json(OPENAI_ONLY)
+        gateway, kiln = _gateway(tmp_path, routes, policy=policy)
+        with pytest.raises(gw.GatewayError, match="kiln_task::inner"):
+            self._attach(gateway)
+        assert not [m for m, *_ in kiln.calls if m == "POST"]
+
+    def test_only_the_build_agent_creates_a_sub_agent(self):
+        roles = [r for r, ops in gw.ROLE_OPS.items() if "create_sub_agent" in ops]
+        assert roles == ["create_experiment_rc"]
+
+    # ---- attaching one: `create_run_config` and `run_task`
+
+    def _attach(self, gateway, tool: str = SUB_TOOL):
+        for key, value in _parent_routes().items():
+            gateway.call.routes.setdefault(key, value)
+        props = {
+            "type": "kiln_agent",
+            "model_provider_name": "openai",
+            "model_name": "gpt-test",
+            "tools_config": {"tools": ["kiln_tool::code::c1", tool]},
+        }
+        return _run(
+            gateway,
+            "create_run_config",
+            name="n",
+            run_config_properties=props,
+            provenance={"derived_from_ids": [SUB_PARENT]},
+        )
+
+    def test_a_run_config_attaches_a_sub_agent_inside_the_policy(self, tmp_path):
+        routes = {
+            **_attached_sub_agent("openai"),
+            ("POST", f"{BASE}/run_configs"): lambda _q, body: {"id": "rc9", **body},
+        }
+        policy = ModelPolicy.from_json(OPENAI_ONLY)
+        gateway, kiln = _gateway(tmp_path, routes, policy=policy)
+        out = self._attach(gateway)
+        assert SUB_TOOL in out["tools"]
+        # Only the task's own record and its run configs were read.
+        assert not any("/runs" in p or "/evals" in p for _m, p, *_ in kiln.calls)
+
+    def test_a_run_config_is_refused_for_the_model_of_its_sub_agent(self, tmp_path):
+        """The model policy is about where the task's data is sent. A
+        sub-agent's input is the task's data."""
+        policy = ModelPolicy.from_json(OPENAI_ONLY)
+        gateway, kiln = _gateway(tmp_path, _attached_sub_agent("groq"), policy=policy)
+        with pytest.raises(gw.GatewayError) as err:
+            self._attach(gateway)
+        assert f"sub-agent tool {SUB_TOOL}" in str(err.value)
+        assert "outside the model policy" in str(err.value)
+        assert not [m for m, *_ in kiln.calls if m == "POST"]
+
+    def test_a_tool_that_calls_the_subject_task_is_refused(self, tmp_path):
+        routes = _attached_sub_agent(task_id=TASK)
+        # The tool pins a run config of the subject task itself, so the
+        # task's run configs hold it beside the parent.
+        routes[("GET", f"{BASE}/run_configs")] = [
+            *_parent_routes()[("GET", f"{BASE}/run_configs")],
+            *routes[("GET", f"{BASE}/run_configs")],
+        ]
+        gateway, kiln = _gateway(tmp_path, routes)
+        with pytest.raises(gw.GatewayError, match="the subject task itself"):
+            self._attach(gateway)
+        assert not [m for m, *_ in kiln.calls if m == "POST"]
+
+    def test_a_tool_id_that_names_no_kiln_task_tool_is_refused(self, tmp_path):
+        def gone(_query, _body):
+            raise KilnAPIError("GET", "x", 404, {"detail": "not found"})
+
+        routes = {
+            ("GET", f"{P}/tool_servers/{SUB_SERVER}/config"): gone,
+            ("GET", f"{P}/tool_servers/m1/config"): {"id": "m1", "type": "remote_mcp"},
+        }
+        gateway, _ = _gateway(tmp_path, routes)
+        for tool in (SUB_TOOL, "kiln_task::m1"):
+            with pytest.raises(gw.GatewayError, match="not a Kiln task tool"):
+                self._attach(gateway, tool)
+
+    def test_a_tool_whose_run_config_is_gone_is_refused(self, tmp_path):
+        routes = _attached_sub_agent()
+        routes[("GET", f"{P}/tasks/{SUB_TASK}/run_configs")] = []
+        gateway, _ = _gateway(tmp_path, routes)
+        with pytest.raises(gw.GatewayError, match="every call of the tool would fail"):
+            self._attach(gateway)
+
+    def test_a_drive_is_refused_for_the_model_of_its_sub_agent(self, tmp_path):
+        rc = {
+            "id": "rc1",
+            "run_config_properties": {
+                "model_name": "gpt-test",
+                "model_provider_name": "openai",
+                "tools_config": {"tools": [SUB_TOOL]},
+            },
+        }
+        routes = {**_attached_sub_agent("groq"), ("GET", f"{BASE}/run_configs"): [rc]}
+        policy = ModelPolicy.from_json(OPENAI_ONLY)
+        gateway, kiln = _gateway(tmp_path, routes, policy=policy)
+        with pytest.raises(gw.GatewayError, match="outside the model policy"):
+            _run(gateway, "run_task", run_config_id="rc1", item_id="tr1")
+        assert not [m for m, *_ in kiln.calls if m == "POST"]
+
+    def test_a_drive_shows_the_sub_agent_calls_and_their_usage(self, tmp_path):
+        """Kiln's `usage` holds the run's own model calls. The answer counts
+        the sub-agent calls and gives the usage of the sub-agent's own run
+        beside it. It never adds the two: the fix for the sum is in Kiln."""
+        rc = {
+            "id": "rc1",
+            "run_config_properties": {
+                "model_name": "m",
+                "model_provider_name": "p",
+                "tools_config": {"tools": [SUB_TOOL]},
+            },
+        }
+        data = f"{PROJECT}:::{SUB_TOOL}:::{SUB_TASK}"
+        run = {
+            "id": "424242600030",
+            "output": {"output": "ok"},
+            "usage": {"cost": 0.01, "total_llm_latency_ms": 300.0},
+            "trace": [
+                {"role": "user", "content": "q"},
+                {"role": "tool", "kiln_task_tool_data": f"{data}:::424242600031"},
+                {"role": "tool", "kiln_task_tool_data": f"{data}:::None"},
+            ],
+        }
+        routes = {
+            **_attached_sub_agent(),
+            ("GET", f"{BASE}/run_configs"): [rc],
+            ("GET", BASE): {"id": TASK, "turn_mode": "single_turn"},
+            ("POST", f"{BASE}/run"): run,
+            ("GET", f"{P}/tasks/{SUB_TASK}/runs/424242600031"): {
+                "id": "424242600031",
+                "input": "SECRET",
+                "usage": {"cost": 0.02, "total_llm_latency_ms": 700.0},
+            },
+        }
+        gateway, _ = _gateway(tmp_path, routes)
+        out = _run(gateway, "run_task", run_config_id="rc1", item_id="tr1")
+
+        # `usage` is what Kiln gave. The sub-agent's own run is beside it.
+        assert out["usage"]["cost"] == 0.01
+        assert out["usage"]["total_llm_latency_ms"] == 300.0
+        assert out["sub_agent_usage"]["cost"] == 0.02
+        assert out["sub_agent_usage"]["total_llm_latency_ms"] == 700.0
+        assert out["sub_agent_calls"] == 2
+        assert "1 of them have no usage record" in out["sub_agent_note"]
+        assert "it is not in `usage`" in out["sub_agent_note"]
+        _clean(out)  # only the usage of the sub-agent's run is read
+
+    def test_a_drive_with_no_sub_agent_call_says_so(self, tmp_path):
+        rc = {
+            "id": "rc1",
+            "run_config_properties": {"model_name": "m", "model_provider_name": "p"},
+        }
+        routes = {
+            ("GET", f"{BASE}/run_configs"): [rc],
+            ("GET", BASE): {"id": TASK, "turn_mode": "single_turn"},
+            ("POST", f"{BASE}/run"): {
+                "id": "424242600040",
+                "output": {"output": "ok"},
+                "trace": [{"role": "user", "content": "q"}],
+            },
+        }
+        gateway, _ = _gateway(tmp_path, routes)
+        out = _run(gateway, "run_task", run_config_id="rc1", item_id="tr1")
+        assert out["sub_agent_calls"] == 0 and out["sub_agent_note"] is None
+        assert out["sub_agent_usage"] is None
+
+    def test_a_train_result_that_calls_a_sub_agent_shows_no_cost(self, tmp_path):
+        """The row's usage is the run's own model calls, not the request's.
+        An agent that reads it would take a delegating arm for a cheap one."""
+        results = f"{BASE}/evals/e1/eval_config/ec1/run_config/rc1/results"
+        data = f"{PROJECT}:::{SUB_TOOL}:::{SUB_TASK}:::None"
+        calls = _eval_run("tr1", "er1", "fine")
+        calls["task_run_trace"] = json.dumps(
+            [{"role": "tool", "kiln_task_tool_data": data}]
+        )
+        plain = _eval_run("tr2", "er2", "fine")
+        routes = {
+            ("GET", f"{BASE}/evals/e1"): {"id": "e1", "current_config_id": "ec1"},
+            ("GET", results): {"results": [calls, plain]},
+            **PLAIN_RCS,
+        }
+        gateway, _ = _gateway(tmp_path, routes)
+        out = _run(gateway, "get_train_results", eval_id="e1", run_config_id="rc1")
+        by_item = {r["item_id"]: r for r in out["rows"]}
+
+        assert by_item["tr1"]["task_cost_usd"] is None
+        assert by_item["tr1"]["latency_ms"] is None
+        assert "calls a sub-agent" in by_item["tr1"]["usage_note"]
+        assert by_item["tr2"]["task_cost_usd"] == 0.01
+        assert by_item["tr2"]["usage_note"] is None
+
+    @pytest.mark.parametrize("spent", [None, {"cost": 0.004}])
+    def test_a_failed_sub_agent_call_in_a_train_result_is_guarded(
+        self, tmp_path, spent
+    ):
+        """Kiln-AI/Kiln#2077 writes no `kiln_task_tool_data` on the error
+        message of a failed call. The gateway knows the call by the name of
+        the tool that the run config attaches. The latency never holds the
+        sub-agent's time. The cost stands only when the message has `usage`."""
+        results = f"{BASE}/evals/e1/eval_config/ec1/run_config/rc1/results"
+        row = _eval_run("tr1", "er1", "fine")
+        call = {"id": "c1", "function": {"name": "read_manifest", "arguments": "{}"}}
+        error = {"role": "tool", "tool_call_id": "c1", "content": "Error: failed."}
+        if spent is not None:
+            error["usage"] = spent
+        row["task_run_trace"] = json.dumps(
+            [{"role": "assistant", "tool_calls": [call]}, error]
+        )
+        attaches = {"tools_config": {"tools": [SUB_TOOL]}}
+        routes = {
+            ("GET", f"{BASE}/evals/e1"): {"id": "e1", "current_config_id": "ec1"},
+            ("GET", results): {"results": [row]},
+            ("GET", f"{BASE}/run_configs"): [
+                {"id": "rc1", "run_config_properties": attaches}
+            ],
+            **_attached_sub_agent(),
+        }
+        gateway, _ = _gateway(tmp_path, routes)
+        out = _run(gateway, "get_train_results", eval_id="e1", run_config_id="rc1")
+        (shown,) = out["rows"]
+        assert shown["latency_ms"] is None
+        if spent is None:
+            assert shown["task_cost_usd"] is None
+        else:
+            assert shown["task_cost_usd"] == 0.01
+
+    def test_a_train_result_that_holds_the_sub_agents_usage_shows_its_cost(
+        self, tmp_path
+    ):
+        """A Kiln with Kiln-AI/Kiln#2077 writes the sub-agent's usage on the
+        tool message and in the run's usage: the cost is the request's. The
+        latency never is."""
+        results = f"{BASE}/evals/e1/eval_config/ec1/run_config/rc1/results"
+        row = _eval_run("tr1", "er1", "fine")
+        data = f"{PROJECT}:::{SUB_TOOL}:::{SUB_TASK}:::None"
+        message = {"role": "tool", "kiln_task_tool_data": data}
+        row["task_run_trace"] = json.dumps([{**message, "usage": {"cost": 0.004}}])
+        routes = {
+            ("GET", f"{BASE}/evals/e1"): {"id": "e1", "current_config_id": "ec1"},
+            ("GET", results): {"results": [row]},
+            **PLAIN_RCS,
+        }
+        gateway, _ = _gateway(tmp_path, routes)
+        out = _run(gateway, "get_train_results", eval_id="e1", run_config_id="rc1")
+        (shown,) = out["rows"]
+        assert shown["task_cost_usd"] == 0.01 and shown["latency_ms"] is None
+        assert shown["usage_note"].startswith("latency not measured")
+
+    def test_two_allowed_models_let_the_two_agents_differ(self, tmp_path):
+        """A policy with two models: the main agent on one, the sub-agent on
+        the other. A third model is refused for either."""
+        policy = ModelPolicy.from_json(
+            {
+                "allow": [
+                    {"provider": "openai", "model": "gpt-test"},
+                    {"provider": "groq", "model": "kimi"},
+                ]
+            }
+        )
+        routes = {
+            **_sub_agent_routes({}),
+            **_attached_sub_agent("groq"),
+            ("POST", f"{BASE}/run_configs"): lambda _q, body: {"id": "rc9", **body},
+        }
+        routes[("GET", f"{P}/tasks/{SUB_TASK}/run_configs")] = [
+            {
+                "id": SUB_RC,
+                "run_config_properties": {
+                    "model_name": "kimi",
+                    "model_provider_name": "groq",
+                },
+            }
+        ]
+        gateway, _ = _gateway(tmp_path, routes, policy=policy)
+        cheap = {**SUB_PROPS, "model_provider_name": "groq", "model_name": "kimi"}
+        made = _run(
+            gateway, "create_sub_agent", **_sub_agent_args(run_config_properties=cheap)
+        )
+        assert (made["model_provider_name"], made["model_name"]) == ("groq", "kimi")
+        assert SUB_TOOL in self._attach(gateway)["tools"]  # the main agent: openai
+        other = {**SUB_PROPS, "model_name": "gpt-other"}
+        with pytest.raises(gw.GatewayError, match="outside the model policy"):
+            _run(
+                gateway,
+                "create_sub_agent",
+                **_sub_agent_args(run_config_properties=other),
+            )

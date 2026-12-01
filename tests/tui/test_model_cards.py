@@ -14,6 +14,7 @@ from model_events import (
     merge,
     probe,
     remeasure,
+    repeat,
     row,
     table,
     val_row,
@@ -165,6 +166,17 @@ def test_landed_success_cards():
     assert all(state == "done" for _, state in run.card("w1-3").steps)
 
 
+def test_an_unverified_arm_is_not_shown_as_no_win():
+    run = wave_one(fix("w1-1"))
+    run.state("w1-1", "analyzing").outcome(
+        "w1-1",
+        rc_id="rc_a",
+        successful=False,
+        unverified_reason="unverified: primary target eval_1 shows no win",
+    )
+    assert run.line5("w1-1") == "○ Unverified: too few items differ"
+
+
 def test_a_card_at_the_gate_shows_its_val_progress():
     run = wave_one(fix("w1-1"))
     run.success("w1-1", "rc_a", row())
@@ -310,6 +322,18 @@ def test_a_re_measure_card():
     assert card.text == (Span(f"Complete the measurement of {START_NAME}"),)
     run.outcome("w1-1")
     assert run.line5("w1-1") == "✓ Measured"
+
+
+def test_a_repeat_card():
+    run = wave_one(repeat("w1-1", START_RC, max_items=20))
+    run.state("w1-1", "measuring")
+    card = run.card("w1-1")
+    assert (card.title, card.qualifier) == ("w1-1", "repeat: Hold placement")
+    assert card.text == (Span(f"Measure {START_NAME} again on 20 train items"),)
+    run.outcome("w1-1")
+    assert run.line5("w1-1") == "✓ Measured"
+    # A repeat never names the run config it measures again.
+    assert run.model.rc_items.get(START_RC) != "w1-1"
 
 
 def test_cut_off_cards():
@@ -688,6 +712,19 @@ def test_the_rebuild_names_the_finding_that_forced_it():
     run.state("w1-2", "building_rc")
     assert run.log()[-1] == (
         "w1-2: names a skill or tool it does not attach, rebuilding once"
+    )
+
+
+def test_the_rebuild_names_the_growth_limit():
+    run = wave_one(fix("w1-1"))
+    run.state("w1-1", "building_rc")
+    # The growth check runs first; the others find nothing.
+    run.emit("growth", item_id="w1-1", rc_id="rc_a", status="over")
+    run.emit("judge_copy", item_id="w1-1", rc_id="rc_a", status="clean")
+    run.state("w1-1", "building_rc")
+    assert run.card("w1-1").line4.text.startswith("rebuilding once · adds too much")
+    assert run.log()[-1] == (
+        "w1-1: adds more harness text than the growth limit allows, rebuilding once"
     )
 
 

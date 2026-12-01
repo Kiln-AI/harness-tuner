@@ -205,8 +205,14 @@ session, which has to redo the work as well as the formatting. Then
 `failed_infra(parse_failure)`, which is terminal: the ladder does not re-run a
 session that produced a bad shape twice.
 
-**A resumable session.** See the timeout case. Nothing else in the loop resumes:
-a crashed *wave* is not resumed, and [limitations.md](limitations.md) says what
+**A long verdict.** The analyzer's `memory_content` over its room
+(`AnalysisInput.content_budget`) gets up to two turns **in the same
+session** that ask for a shorter content. Only the new `memory_content` is
+taken from a reply. A turn that fails ends the turns, and code clamps the
+content on the write.
+
+**A resumable session.** See the timeout case. Nothing else in the loop
+resumes: a crashed *wave* is not resumed, and [limitations.md](limitations.md) says what
 that costs.
 
 ## 6. Capabilities an agent CLI may or may not have
@@ -451,6 +457,7 @@ Codex home:
 | `":workspace_roots" = {"." = "write"}` | The session's scratch directory, its workspace. `"read"` for the read-only roles (`READ_ONLY_ROLES`: the val readers, the two reviewers and the baseline reviewer). |
 | the agents folder's `.agents/skills` = `"read"` | The skills, and nothing else of the state folder. |
 | the run folder's `scratch/traces` = `"read"` | The gateway's trace folder, for the roles that read traces (`TRACE_READER_ROLES`) only. |
+| the run folder's `scratch/traces/_expected` = `"deny"` | The expected-output files in the trace folder, for the baseline reviewer (`NO_EXPECTED_ROLES`) only. Codex applies the entry of the deeper path, so the deny holds inside the readable folder. |
 | `network.enabled = false` | No network for any command: no `curl` to the Kiln server. |
 
 This is an **allow list**, where the Claude fence is a deny list: a directory
@@ -504,7 +511,7 @@ Against section 6:
 | Read fence | Yes: the OS sandbox, an allow list. |
 | Per-run MCP configuration | Yes: `-c mcp_servers.<name>=…` from the same rendered files as Claude. |
 | Pre-tool hook | Not used. The session's only MCP servers are the ones passed, each limited to the role's tools. |
-| Session resume | For the repair retry: `codex exec resume <thread id>`. **Not** after a timeout: the id cannot be chosen before the spawn, and a killed session never prints it. The ladder re-runs the session. |
+| Session resume | For the repair retry and the shorten turns: `codex exec resume <thread id>`. **Not** after a timeout: the id cannot be chosen before the spawn, and a killed session never prints it. The ladder re-runs the session. |
 | Structured result return | Yes: the final `agent_message` event holds the envelope. |
 
 What else differs:
@@ -546,9 +553,9 @@ session cannot read or change it) and names with `OPENCODE_CONFIG`:
 | Rule | Effect |
 |---|---|
 | `"*": "deny"` | Every tool is denied, so the shell, web fetch, web search, grep, glob, sub-agents and the rest are not in the session at all. |
-| `read` | Allowed in the session's workspace and in the agents folder's `.agents/skills`, and in the gateway's trace folder for the roles that read traces. Also allowed for the `tool_*` files in OpenCode's own `tool-output` folder (`<XDG data>/opencode/tool-output`): when OpenCode cuts a long tool answer, it puts the rest there and names the file. The agent cannot list that folder. Denied everywhere else. |
+| `read` | Allowed in the session's workspace and in the agents folder's `.agents/skills`, and in the gateway's trace folder for the roles that read traces. Also allowed for the `tool_*` files in OpenCode's own `tool-output` folder (`<XDG data>/opencode/tool-output`): when OpenCode cuts a long tool answer, it puts the rest there and names the file. The agent cannot list that folder. Denied everywhere else. For the baseline reviewer, the `_expected/` folder of the trace folder is denied by a rule after the allow. |
 | `edit` | Allowed in the workspace, except its `.agents/`: that holds the link to the agents folder's skills, which every later session and run reads. Denied for the read-only roles (the val readers, the two reviewers and the baseline reviewer). |
-| `external_directory` | Denied, except the workspace, the skills, the `tool_*` files in OpenCode's `tool-output` folder and, for the roles that read traces, the trace folder. |
+| `external_directory` | Denied, except the workspace, the skills, the `tool_*` files in OpenCode's `tool-output` folder and, for the roles that read traces, the trace folder (without its `_expected/` folder for the baseline reviewer). |
 | `skill` | `{"*": "deny", "<name>": "allow", …}`: denied, except the run's own skills, by the name in each `SKILL.md` of the agents folder's `.agents/skills`. The names are read at each spawn. |
 | `kiln_harness_tuner_gateway_*` | Allowed: the gateway serves only the role's operations. |
 | `skill_installer_<tool>` | Allowed by name, for the two roles that hold the installer. |
@@ -579,7 +586,7 @@ Against section 6:
 | Read fence | Yes, at the tool level: an allow list in its permission rules. Not an OS sandbox — as strong as OpenCode's own checks. |
 | Per-run MCP configuration | Yes: `mcp` in the session's config, from the same rendered files as Claude. Each server's request timeout is 30 minutes (OpenCode's default is 5 seconds). |
 | Pre-tool hook | Not used. The session's only MCP servers are the ones passed, and the installer's tools are allowed by name. |
-| Session resume | For the repair retry: `--session <id>`. **Not** after a timeout: the id is not known before the spawn. The ladder re-runs the session. |
+| Session resume | For the repair retry and the shorten turns: `--session <id>`. **Not** after a timeout: the id is not known before the spawn. The ladder re-runs the session. |
 | Structured result return | Yes: the text of the last step holds the envelope. |
 
 What else differs:

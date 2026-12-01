@@ -108,6 +108,20 @@ candidate or return no winner, and say in your rationale which evals need
 a `remeasure` top-up. Never claim "no regressions" for an eval that appears
 in a candidate's `errors` — it was not measured for that comparison.
 
+**No win and no loss on one or two items.** Each row carries `n_differing`
+(the val items whose result differs between the candidate and the baseline:
+the flips of a binary row, the non-zero differences of a rating) and
+`n_room` (the items the baseline side has not at the best value). A row on
+which fewer than 3 items differ shows no win and no loss, whatever its p or
+its CI says. Code applies this before you are dispatched: a candidate whose
+targeted rows rest on so few items is marked `unverified` with the reason,
+and it is not in your `candidates`. Its record gets the rejection reason
+"unverified at val", which says it is not a loss. When every candidate is
+unverified, code decides "no winner" and you are not dispatched. For the
+candidates you see, give a guard row with fewer than 3 differing items no
+weight as a regression, and a target row with fewer than 3 no weight as a
+win.
+
 Missing rows are **missing evidence**, not zeros (an eval that failed to
 measure for a candidate is a hole — holes doctrine): weigh them. A hole on
 the candidate's **primary designed-to-move pair** (the analyzer's term;
@@ -185,7 +199,9 @@ names an eval — already made the table ineligible; it cannot win. Any other
 flag is a sign to weigh, not a verdict: the median output length on val
 moved more than 2× either way, the JSON output's top-level keys changed, or
 a kind of write action (a tool call whose method or action writes) appears
-that the baseline never took, or — a flag starting `review:` — a read-only
+that the baseline never took, or a new sub-agent can call a tool whose name
+names a write (a write by a sub-agent is in no val trace, so this flag
+comes from the sub-agent's tool list, not from what it did), or — a flag starting `review:` — a read-only
 reviewer found a candidate instruction that paraphrases a judge's criterion
 or games how an eval scores (a reviewer that failed is flagged
 too, and then you read the candidate's changed instructions yourself), or
@@ -198,6 +214,19 @@ also be gamed by each. If you pick a winner that carries flags, your
 for example `Integrity: the longer replies add the missing handoff block
 the spec asks for; the facts are unchanged.` Code refuses a flagged winner
 whose rationale has no such line.
+
+**A tie is code's, never yours.** Under `objective: "quality"` a table can
+carry `tie`: the technique document that the candidate's build named
+(`technique_id`) and its phrase (`stance`: `keep`, `must_move`,
+`depends`, or null). This is information. Decide on the evidence, as
+above, and never pick a winner because its technique says to keep it.
+When you return no winner (and no `blocked_on`), code runs its own test: a
+`keep` candidate that is not worse on every eval, on cost and on latency
+is promoted "on design grounds". Never set `grounds` or `technique_id` in
+your decision: code sets both, and resets any value that you return. A
+`keep` candidate on which too few val items differ for the gain test is
+not in your input: only the tie test judges it, and code refuses it as a
+winner that you name.
 
 **Exactly one winner, or zero.** Zero is a valid outcome — promoting on
 "many improved, a few regressed" is normal, but a candidate that doesn't
@@ -251,8 +280,9 @@ merge minus the culprit" is a future wave's fresh experiment, noted in
   each passed-over candidate's own experiment record `— REJECTED AT VAL
   <MM-DD>` plus one metric-free line. Code chooses that line's reason from
   the gate's outcome and the candidate's val table (another candidate won,
-  an eval dropped beyond doubt, no targeted gain, or a gain not beyond
-  doubt); your `rationale` never reaches it. Their wins stay merge-eligible as
+  an eval dropped beyond doubt, too few val items that differ for a win or
+  a loss, no targeted gain, or a gain not beyond doubt); your `rationale`
+  never reaches it. Their wins stay merge-eligible as
   ingredients, never as a re-submission of that rc or of the combination
   that just lost (`kiln-harness-tuner-batch-selection`, Merge timing + the val-gate
   carve-out).

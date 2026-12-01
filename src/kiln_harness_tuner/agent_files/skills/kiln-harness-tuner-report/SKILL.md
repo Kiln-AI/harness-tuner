@@ -88,6 +88,22 @@ going looking.
   advice to create each eval in the Kiln app and a link to the Kiln docs.
   Name the issues in Suggested next steps and point at that section; never
   restate its link or call a dropped item a failure.
+- `external_defects`, `defect_guard_actions`: the defects outside the
+  harness. A defect is a tool that returns wrong data, stale data, or a
+  quota: no experiment can fix it, and the owner fixes it outside the
+  tuner. `external_defects` is each open defect record, read from memory
+  when the report is written (`source`, `kind`, `seen`, `item_ids`,
+  `blocked_item_ids`, `issue_ids`, who recorded it and in which run);
+  `null` when the read failed, and `recorded_defects` then holds the
+  one-line summary of each record that an agent wrote in this run. A
+  record can be from an earlier run. `defect_guard_actions` is what code
+  did to planned fix arms because of them: it removed blocked items from an
+  arm's targets (`targets_removed`), or dropped the arm (`dropped`; a
+  dropped arm never ran and has no outcome). Code appends a "Fix
+  elsewhere: defects outside the harness (code-computed)" section after
+  your markdown, with each record's evidence. Name each defect in one line in Outcome, put
+  "fix it" first in Suggested next steps, and point at that section. Never
+  rebuild the section, and never call a defect a failure of an experiment.
 - `detectability` and `noise_check`: the pre-run check —
   per (eval, score) the train items with room, the significance floor, and
   the val split's size with an estimate of its room — and, with
@@ -97,6 +113,12 @@ going looking.
   are a split size and an estimate, never a val result, and they are
   val-grade. If `detectability.overridden` is true, say in the Setup section
   that the check refused and the run went on under `--allow-underpowered`.
+- `repeats`: the `repeat` items the planner asked for — a run config
+  measured again on train items it had stored rows for, and how many items
+  changed. Code appends a "Repeat measurements (code-computed)" table
+  after your markdown. Point at it; never restate its numbers. A repeat is
+  evidence about noise: never describe one as an experiment, a win or a
+  loss.
 - `model_preflight`: the start-up model preflight — each
   model checked (`checks[]`: provider, model, `baseline`, `outcome`,
   `reason`, `attempts`, `context_window`), the baseline's estimated prompt
@@ -119,8 +141,19 @@ going looking.
 - `waves[]`: `wave`, `should_wrap_up` (the wrap-up wave), `plan_headline`,
   `rejected_summary`, `items[]`, `promotion` (a `PromotionDecision` — winner
   + rationale + regressed issues), `promotion_skipped` (a promote hard-fail
-  — report it: the candidates' wins stayed pooled), `tripwire` (aborted
-  wave, infra class).
+  — report it: the candidates' wins stayed pooled), `pooled` (the rc ids
+  whose val evidence had holes — a failed fill, coverage under the floor,
+  an incomplete speed or cost pass: the gate did not judge them, so they
+  are neither promoted nor rejected, and they stay pooled),
+  `rejected_incomplete` (the rc ids that code rejected at this gate because
+  their val evidence had holes at repeated gates of the run: each is
+  stamped `— REJECTED AT VAL`, also in a wave with `promotion_skipped` or
+  with no decision), `baseline_val_holes` (set only at the gate where the
+  baseline's own val evidence had holes at repeated gates of the run; it
+  names the baseline rc. From that gate on, those holes count against the
+  candidates. Report it: the gate could not measure the baseline on val,
+  and that is why the wins stayed pooled), `tripwire` (aborted wave, infra
+  class).
 - `items[]`: `item_id`/`kind` (`fix` / `merge` / `eval` = build a new eval /
   `measure` = run an existing eval against the baseline to settle an
   `UNMEASURED:` issue)/`label`, `outcome` (`status`:
@@ -136,7 +169,11 @@ going looking.
   cap, the spend and the items judged; report it as unfinished, not as a
   loss); `result` — the analyzer's
   `successful` + `findings` + `memory_overview`, `None` for `eval` and
-  `measure` items, which run no analyzer), `spend_usd`, `elapsed_secs`. A
+  `measure` items, which run no analyzer; `result.unverified_reason` is set
+  by code when fewer than 3 items differed between the arm and its parent
+  on the primary target: report that arm as unverified — no win and no
+  loss, untested at that size — never as refuted), `spend_usd`,
+  `elapsed_secs`. A
   completed `measure` item carries no verdict field: whether the baseline
   reproduced the issue is in the issue memory, not in `RunStatus` — say it
   measured, and read the memory if the round's story needs the answer. An
@@ -149,6 +186,20 @@ going looking.
   measured only partly, say which rule stopped it and point at that table.
   Never call a partly measured arm unfinished work that should have run in
   full: a stop rule ended it on purpose.
+  `outcome.prediction` is set when code graded the arm on its train rows.
+  `items` gives each item that the plan named, with its result: a `fix`
+  item is `fixed` or `still_failing`, an `at_risk` item is `held` or
+  `broke`, and `wrong_side` or `not_measured` mean that the item has no
+  such result. `broke` of `passing_judged` counts the items that the
+  parent passes and that now fail, and `other_breaks` names those that
+  the plan did not predict. `breaks_clear` says that the breaks are
+  clearly above the run's noise rate. `lines` are the lines on the
+  experiment record. Code appends a "Graded predictions and the fix check
+  (code-computed)" table: one row for each graded arm. Point at it. For an
+  arm whose fix check is `FLAG`, say in its line that it fixed its targets
+  and broke passing items, or that a target still fails. A flag is
+  caution: it is not the reason an arm won or lost. These are train
+  counts, never a val result.
 - `screen_results`: the first 12 rows of the trade-off table
   below, in its order, without per-eval counts; the table itself has every
   candidate this run screened (`ScreenResult`): label, `overrides`, `items`,
@@ -201,8 +252,12 @@ eval out.>
 baseline lineage old → new. If nothing promoted, say what pooled instead —
 and when the gate returned a decision, every candidate it passed over is
 stamped `— REJECTED AT VAL`, so that rc returns only inside a different
-combination, never re-run as-is (a `promotion_skipped` wave stamps nothing:
-those wins are freely re-nominatable).>
+combination, never re-run as-is. In a `promotion_skipped` wave, the gate
+stamps no candidate: those wins are freely re-nominatable. A candidate in a
+wave's `pooled` is not stamped either: its val evidence had holes, so it
+was not judged. The exception is a wave's `rejected_incomplete`: code
+stamped those rcs `— REJECTED AT VAL` whatever the gate decided, also in a
+`promotion_skipped` wave, so they are not re-nominatable as-is.>
 
 ## Promotions
 <per promotion: winner rc, its experiment, the rationale/val summary,
@@ -212,19 +267,31 @@ request against the baseline: the `latency.median_ratio` and
 stored eval runs, so information, not a verdict). "None" is a valid
 section. Then one line per entry of `gate_blocks`: "blocked: <rc> (<experiment>) — <reasons>".
 Never leave a block out: it is the one gate outcome that says a prompt
-copies an eval.>
+copies an eval.
+A promotion whose decision has `grounds: "design"` was made on a tie: the
+evidence step chose no winner, and code promoted a candidate whose
+technique (`technique_id`) says `Keep it.` because val showed no loss on
+any eval, on cost or on latency. Label it "on design grounds (a tie on
+val)", name the technique, and say that its val numbers show no gain. Do
+not count it as a quality improvement in Outcome. It closed no issue.>
 
 ## Experiments, by wave
-<per wave: one line per item — label, `change.summary` when the item carries a `change` (the build agent's structured what-changed block — cite its `changes` entries when the outcome turns on one of them), outcome numbers (from memory_overview),
+<per wave: one line per item — label, its lever when the arm changed the input transform (its experiment record then has an `input transform:` line: write "lever: input_transform" and what that line says about the change and whether it was applied), `change.summary` when the item carries a `change` (the build agent's structured what-changed block — cite its `changes` entries when the outcome turns on one of them), outcome numbers (from memory_overview),
 or the failure class. Include rejected_summary highlights and tripwires.>
 
 ## Issues moved
 <FIXED (with citations) · reopened at promotion · WONT_FIX (not reproduced /
-deliberate) · still open, worth the next run.>
+deliberate) · still open, worth the next run. A `smell` issue whose last
+lines hold `no longer shown on baseline <rc>` was closed by code because
+that baseline no longer shows the smell: say so, and do not cite an
+experiment for it unless the record names one.>
 
 ## Open unknowns & assumptions
 <each OPEN: record raised or still standing: question, default assumed, what
-it gates, re-ask condition.>
+it gates, re-ask condition. The questions to the owner (`owner_questions` in
+RunStatus) are listed by code in a "Questions for the owner (code-computed)" section after
+your markdown: name how many were answered and how many took their default,
+point at that section, and never restate its options.>
 
 ## Spend
 <narrate: both lanes named with what they mean (API keys $ = real money today,
@@ -255,7 +322,9 @@ promotion is "no clear loss", never "no loss". When the run screened candidates,
 cheapest or fastest rows with what they lost (see `screen_results`).>
 
 ## Suggested next steps
-<from the experiments' next: lines, pooled unmerged wins (say which are
+<first, each defect outside the harness that the owner must fix (see the
+"Fix elsewhere: defects outside the harness (code-computed)" section); then,
+from the experiments' next: lines, pooled unmerged wins (say which are
 val-rejected: ingredients for a different combination, not re-runs), starved
 issues, each promoted change whose hypothesis says "not in the knowledge" (a
 candidate for the knowledge system), and, while eval building is off, the issues no eval measures (create

@@ -20,6 +20,7 @@ from conftest import (
 from fake_dispatcher import infra, ok
 from fake_kiln import make_eval, make_job_error, make_run, make_run_config, make_score
 
+from kiln_harness_tuner.failure_notes import load_notes
 from kiln_harness_tuner.kiln import KilnAPIError
 from kiln_harness_tuner.memory_schema import (
     VAL_STATS_OVERVIEW,
@@ -31,6 +32,8 @@ from kiln_harness_tuner.orchestrator import (
     SpendMeter,
     _active_evals,
     _eval_train_sizes,
+    _flag_dropped_ideas,
+    _rejected_ideas,
     _run_wave,
     orchestrate,
     time_limit_detail,
@@ -42,6 +45,7 @@ from kiln_harness_tuner.schemas import (
     EvalBuildReport,
     EvalTarget,
     ExperimentItem,
+    FailureNote,
     IngredientOutcome,
     MergeWork,
     OpenUnknown,
@@ -49,6 +53,7 @@ from kiln_harness_tuner.schemas import (
     PromotionDecision,
     RcBuildResult,
     RegressedIssue,
+    RejectedIdea,
     WinRef,
 )
 from kiln_harness_tuner.setup import EvalSplitAuditError, SetupPreconditionError
@@ -72,21 +77,24 @@ def seed_active_eval(kiln) -> None:
 
 
 def seed_train(kiln, candidate_rc: str, parent_rc: str = "rc_base") -> None:
+    """The candidate fixes the parent's three train failures: enough items
+    differ for a train verdict (`thin_evidence.MIN_DIFFERING_ITEMS`)."""
     kiln.results[("eval_1", parent_rc, "train")] = [
-        make_run("t1", accuracy=0.0),
+        *(make_run(f"t{i}", accuracy=0.0) for i in (1, 3, 4)),
         make_run("t2", accuracy=1.0),
     ]
     kiln.pending[("eval_1", candidate_rc, "train")] = [
-        make_run("t1", accuracy=1.0),
-        make_run("t2", accuracy=1.0),
+        make_run(f"t{i}", accuracy=1.0) for i in (1, 2, 3, 4)
     ]
 
 
 def seed_val(kiln, *rc_ids: str) -> None:
+    """Flat on val: both sides pass v2 and fail v1, v3 and v4. Three items
+    had room, so the flat result is "no gain", not "unverified"."""
     for rc_id in rc_ids:
         score = 0.5 if rc_id == "rc_base" else 1.0
         kiln.pending[("eval_1", rc_id, "val")] = [
-            make_run("v1", accuracy=0.0),
+            *(make_run(f"v{i}", accuracy=0.0) for i in (1, 3, 4)),
             make_run("v2", accuracy=score),
         ]
 
@@ -240,9 +248,9 @@ async def test_head_to_head_two_candidates_only_the_winners_issue_closes():
         assert row.split == "val"
         assert row.compared_to == "prior_baseline"
         assert row.baseline_rc_id == "rc_base"
-        assert row.n_items == 2
+        assert row.n_items == 4
         assert row.delta == pytest.approx(0.0)
-        assert row.n_expected == 2
+        assert row.n_expected == 4
         assert row.coverage == pytest.approx(1.0)
         assert row.missing_item_ids == []
     # Winner's issue closed; the loser's ISSUE record gets no writes (train
@@ -363,8 +371,8 @@ async def test_partial_baseline_val_fill_does_not_drop_the_eval():
     [row] = promo_req.candidates[0].per_eval
     assert row.split == "val"
     assert row.n_items == 1  # v1 only — the intersection
-    assert row.n_expected == 2  # candidate side measured both val items
-    assert row.coverage == pytest.approx(0.5)
+    assert row.n_expected == 4  # candidate side measured every val item
+    assert row.coverage == pytest.approx(0.25)
     assert row.missing_item_ids == ["v2"]
     # The analyzer's eval_job_errors event reached the shared log (wiring).
     assert "eval_job_errors" in [k for k, _ in ctx.log.events]
@@ -523,7 +531,7 @@ async def test_refused_verdict_and_stamp_writes_are_logged_and_the_run_goes_on()
     _promotion_scenario(ctx)
     ctx.dispatch.queue("promote_best", decision("rc_cand"))
 
-    async def refuse(exp_mem_id, res):
+    async def refuse(exp_mem_id, res, code_lines=()):
         raise ExperimentStateError(
             f"experiment {exp_mem_id} is verdict — refusing to record a verdict"
             " (allowed moves: none)"
@@ -1723,10 +1731,13 @@ async def test_a_failed_size_read_never_costs_a_wave():
     kiln.evals["eval_2"] = make_eval("eval_2", "ec_2")
     kiln.specs.append({"id": "spec_2", "eval_id": "eval_2", "status": "active"})
     kiln.results[("eval_1", "rc_base", "train")] = [make_run("t1")]
-    kiln.results_behaviors[("eval_2", "rc_base", "train")] = ["http500"]
+    # Two reads of these rows come before the plan: the smell detectors that
+    # read traces, then the count. Each one fails, and each one degrades.
+    kiln.results_behaviors[("eval_2", "rc_base", "train")] = ["http500"] * 2
     ctx.dispatch.queue("batch_plan", ok(make_plan(loop_exit="done")))
     result = await orchestrate(ctx, "", timeout_mins=180)
     assert result == "done"
+    assert kiln.results_behaviors[("eval_2", "rc_base", "train")] == []
     (plan_input,) = ctx.dispatch.calls_to("batch_plan")
     assert plan_input.eval_sizes == {"eval_1": 1}
     assert ("eval_size_unavailable", {"eval_id": "eval_2"}) in [
@@ -2332,12 +2343,11 @@ async def test_val_pass_spend_reaches_accounting():
     ctx = make_ctx()
     _promotion_scenario(ctx)
     ctx.kiln.pending[("eval_1", "rc_base", "val")] = [
-        make_run("v1", cost=0.1, accuracy=0.0),
-        make_run("v2", cost=0.1, accuracy=0.5),
+        *(make_run(f"v{i}", cost=0.05, accuracy=0.0) for i in (1, 3, 4)),
+        make_run("v2", cost=0.05, accuracy=0.5),
     ]
     ctx.kiln.pending[("eval_1", "rc_cand", "val")] = [
-        make_run("v1", cost=0.2, accuracy=1.0),
-        make_run("v2", cost=0.2, accuracy=1.0),
+        make_run(f"v{i}", cost=0.1, accuracy=1.0) for i in (1, 2, 3, 4)
     ]
     ctx.dispatch.queue("promote_best", decision("rc_cand"))
     await orchestrate(ctx, "", timeout_mins=180)
@@ -2577,9 +2587,17 @@ async def test_ineligible_winner_is_blocked_at_the_gate():
     assert any("below the 95% floor" in e.detail for e in table.errors)
     # Blocked: baseline untouched, block event logged, nothing stamped.
     assert kiln.memories["mem_baseline"]["overview"] == BASELINE_OVERVIEW
-    (blocked,) = [f for k, f in ctx.log.events if k == "promotion_blocked"]
-    assert blocked["winner_rc_id"] == "rc_cand"
+    # Two events: the candidate stays pooled (its val evidence has holes),
+    # and the gate refuses the agent's pick.
+    blocks = [f for k, f in ctx.log.events if k == "promotion_blocked"]
+    assert [(f["winner_rc_id"], bool(f.get("pooled"))) for f in blocks] == [
+        ("rc_cand", True),
+        ("rc_cand", False),
+    ]
     assert not any("REJECTED" in m["overview"] for m in kiln.memories.values())
+    # Every hole is on the baseline side: the gate does not count against
+    # the candidate's bound.
+    assert ctx.holed_gates == {}
 
 
 async def test_budget_exhausted_exits_before_a_wave():
@@ -2709,15 +2727,15 @@ async def test_quota_circuit_break_exits_cleanly_with_the_fallback_report():
 
 
 def _seed_val_win(kiln, cand: str = "rc_cand") -> None:
-    """Val rows where the candidate really improves: baseline 1/2 pass,
-    candidate 2/2 — `seed_val` leaves both at 1/2 (a flat delta)."""
+    """Val rows where the candidate really improves: baseline 1/4 pass,
+    candidate 4/4, three items fixed — `seed_val` leaves both at 1/4 (a
+    flat delta)."""
     kiln.pending[("eval_1", "rc_base", "val")] = [
-        make_run("v1", accuracy=0.0),
+        *(make_run(f"v{i}", accuracy=0.0) for i in (1, 3, 4)),
         make_run("v2", accuracy=1.0),
     ]
     kiln.pending[("eval_1", cand, "val")] = [
-        make_run("v1", accuracy=1.0),
-        make_run("v2", accuracy=1.0),
+        make_run(f"v{i}", accuracy=1.0) for i in (1, 2, 3, 4)
     ]
 
 
@@ -2936,6 +2954,109 @@ async def test_planner_receives_lever_attempts_from_the_prior_wave():
     assert second.lever_attempts == {"issue_1": {"prompt": 1}}
 
 
+async def test_three_failed_arms_drop_the_idea_and_the_planner_sees_it():
+    """The three-failures rule runs in code before each plan: the
+    `dropped_idea` record is written once, the planner gets the list, and a
+    planned arm on a dropped idea is logged, not removed."""
+    ctx = make_ctx()
+    _promotion_scenario(ctx)
+    ctx.dispatch.queue("promote_best", decision(None, rationale="not yet"))
+    for n in range(3):
+        ctx.kiln.add_memory(
+            f"EXP 070{n}-w1-1 (prompt): old arm — REFUTED",
+            "task::t1",
+            ["experiment"],
+            content=f"issue: issue_1\ntechnique: prompt\nidea: prompt\nrc: rc_old{n}",
+        )
+
+    await orchestrate(ctx, "", timeout_mins=180)
+
+    first, second = ctx.dispatch.calls_to("batch_plan")
+    (idea,) = first.rejected_ideas
+    assert (idea.issue_memory_id, idea.idea, idea.dropped) == (
+        "issue_1",
+        "prompt",
+        True,
+    )
+    assert idea.dropped_memory_id is not None
+    assert second.rejected_ideas[0].dropped_memory_id == idea.dropped_memory_id
+    dropped = [m for m in ctx.kiln.memories.values() if "dropped_idea" in m["tags"]]
+    assert len(dropped) == 1
+    (event,) = [f for k, f in ctx.log.events if k == "idea_dropped"]
+    assert event["issue_memory_id"] == "issue_1" and event["failures"] == 3
+    # The wave-1 arm is the same idea on the same issue: logged, still run.
+    (flag,) = [f for k, f in ctx.log.events if k == "dropped_idea_planned"]
+    assert flag["item_id"] == "w1-1"
+    assert ctx.dispatch.calls_to("create_experiment_rc")
+
+
+def test_an_arm_on_an_existing_run_config_is_not_flagged():
+    ctx = make_ctx()
+    idea = RejectedIdea(
+        issue_memory_id="issue_1", idea="prompt", failures=3, dropped=True
+    )
+    fresh, reuse = fix_item("w1-1"), fix_item("w1-2")
+    reuse.work.existing_rc_id = "rc_old"
+    other = fix_item("w1-3")
+    other.work.technique = "skill"
+    _flag_dropped_ideas(ctx, make_plan(fresh, reuse, other), [idea], wave=1)
+    flagged = [f["item_id"] for k, f in ctx.log.events if k == "dropped_idea_planned"]
+    assert flagged == ["w1-1"]
+
+
+async def test_a_failed_memory_read_leaves_the_list_empty():
+    ctx = make_ctx()
+
+    async def broken():
+        raise KilnAPIError("GET", "/memories", 500, {"detail": "down"})
+
+    ctx.memory.rejected_ideas = broken
+    assert await _rejected_ideas(ctx, wave=1) == []
+    assert [k for k, _ in ctx.log.events] == ["rejected_ideas_unavailable"]
+
+
+async def test_the_readers_failure_notes_are_stored_for_the_cards(tmp_path):
+    ctx = make_ctx()
+    ctx.run_dir = tmp_path
+    _promotion_scenario(ctx)
+    ctx.dispatch.queue("promote_best", decision(None, rationale="not yet"))
+    note = FailureNote(
+        eval_id="eval_1", item_id="item_7", kind="config", lost_at="final reply"
+    )
+    on_parent = note.model_copy(
+        update={"item_id": "item_8", "run_config_id": "rc_base"}
+    )
+    made_up = note.model_copy(update={"item_id": "item_9", "run_config_id": "rc_x"})
+    plan = make_plan(fix_item("w1-1"))
+    plan.failure_notes = [note]
+    ctx.dispatch.queues["batch_plan"][0] = ok(plan)
+    ctx.dispatch.queues["analyze_experiment_results"][0] = ok(
+        make_result(
+            failure_notes=[
+                note.model_copy(update={"kind": "judge"}),
+                on_parent,
+                made_up,
+            ]
+        )
+    )
+
+    await orchestrate(ctx, "", timeout_mins=180)
+
+    notes = load_notes(tmp_path)
+    assert [(n.by, n.item_id, n.run_config_id) for n in notes] == [
+        ("batch_plan", "item_7", "rc_base"),
+        ("analyze_experiment_results", "item_7", "rc_cand"),
+        # The analyzer read the parent's trace: kept. An unknown run config
+        # falls back to the candidate.
+        ("analyze_experiment_results", "item_8", "rc_base"),
+        ("analyze_experiment_results", "item_9", "rc_cand"),
+    ]
+    assert [f["by"] for k, f in ctx.log.events if k == "failure_notes"] == [
+        "batch_plan",
+        "analyze_experiment_results",
+    ]
+
+
 # ---- the code rule decides on the TARGET beyond doubt,
 # ---- hands a nominal-only win to the agent, and never averages mixed units
 
@@ -2970,13 +3091,13 @@ async def test_code_rule_rejects_when_the_target_falls_and_a_guard_rises():
     ctx = make_ctx(gate_agent="auto")
     _auto_scenario(ctx)
     kiln = ctx.kiln
-    # The target slips on val: baseline 2/2, candidate 1/2 (CI straddles zero).
+    # The target slips on val: baseline 4/4, candidate 1/4 (CI straddles
+    # zero). Three items differ, so the slip is "no gain", not "unverified".
     kiln.pending[("eval_1", "rc_base", "val")] = [
-        make_run("v1", accuracy=1.0),
-        make_run("v2", accuracy=1.0),
+        make_run(f"v{i}", accuracy=1.0) for i in (1, 2, 3, 4)
     ]
     kiln.pending[("eval_1", "rc_cand", "val")] = [
-        make_run("v1", accuracy=0.0),
+        *(make_run(f"v{i}", accuracy=0.0) for i in (1, 3, 4)),
         make_run("v2", accuracy=1.0),
     ]
     # A guard eval on a rating scale that rises a lot.

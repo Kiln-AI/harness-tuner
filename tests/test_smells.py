@@ -15,6 +15,7 @@ from conftest import make_ctx, make_plan, make_tracker
 from fake_dispatcher import ok
 from fake_kiln import make_eval, make_run
 from test_orchestrator import seed_baseline
+from trace_detector_cases import FIRING as TRACE_FIRING
 
 from kiln_harness_tuner.model_catalog import Catalog
 from kiln_harness_tuner.model_catalog.schema import CatalogModel
@@ -40,6 +41,7 @@ from kiln_harness_tuner.smells.thresholds import (
     LONG_PROMPT_CHARS,
     LONG_SKILL_DESCRIPTION_CHARS,
     LONG_TOOL_DESCRIPTION_CHARS,
+    MANY_SKILLS,
     MANY_TOOLS,
     OLD_MODEL_MONTHS,
     OLD_MODEL_MONTHS_SOURCE,
@@ -69,6 +71,10 @@ def inputs(
 
 def tool_ids(count: int) -> tuple[str, ...]:
     return tuple(f"mcp::remote::server::tool_{i}" for i in range(count))
+
+
+def skills(count: int, chars: int = 10) -> dict[str, SkillText]:
+    return {f"id_s{i}": skill(f"s{i}", chars) for i in range(count)}
 
 
 def tool(name: str, chars: int) -> dict:
@@ -106,6 +112,12 @@ CASES = {
         MANY_TOOLS,
         "The run config attaches",
         "tools",
+    ),
+    "many_skills": (
+        lambda n: inputs(skills=skills(n)),
+        MANY_SKILLS,
+        "The run config attaches",
+        "skills",
     ),
 }
 
@@ -167,6 +179,42 @@ def test_many_tools_counts_neither_skills_nor_a_repeated_id():
     assert BY_ID["many_tools"].run(inputs(tool_ids=at_the_reference)) == []
 
 
+def test_many_skills_is_silent_at_the_reference():
+    _silent_at_the_reference("many_skills")
+
+
+def test_many_skills_reports_above_the_reference_with_value_and_source():
+    _reports_above_the_reference("many_skills")
+
+
+def test_many_skills_counts_neither_tools_nor_a_repeated_id():
+    at_the_reference = inputs(skills=skills(MANY_SKILLS), tool_ids=tool_ids(60))
+    repeated = replace(
+        at_the_reference.texts,
+        skill_ids=(*at_the_reference.texts.skill_ids, "id_s0"),
+    )
+    assert BY_ID["many_skills"].run(replace(at_the_reference, texts=repeated)) == []
+
+
+def test_many_skills_gives_the_total_length_of_the_descriptions():
+    (found,) = BY_ID["many_skills"].run(inputs(skills=skills(MANY_SKILLS + 1, 100)))
+    total = (MANY_SKILLS + 1) * 100
+    assert found.fact.endswith(f"Their descriptions have {total:,} characters in all.")
+    assert found.value == MANY_SKILLS + 1
+
+
+def test_many_skills_counts_the_skills_whose_text_cannot_be_read():
+    """The count needs only the run config. The total length is left out
+    when the text of a skill cannot be read."""
+    ids = tuple(f"s{i}" for i in range(MANY_SKILLS + 1))
+    unread = replace(inputs(), texts=RcText(prompt="short", skill_ids=ids, skills=None))
+    (found,) = BY_ID["many_skills"].run(unread)
+    assert found.fact == (
+        f"The run config attaches {MANY_SKILLS + 1:,} skills. The reference is"
+        f" {MANY_SKILLS:,}."
+    )
+
+
 def test_a_detection_names_each_tool_and_each_skill_over_the_reference():
     over = LONG_TOOL_DESCRIPTION_CHARS + 1
     found = BY_ID["long_tool_description"].run(
@@ -224,7 +272,11 @@ def test_a_detection_fact_has_no_judgement_word():
         (detection,) = BY_ID[detector_id].run(given)
         words = set(re.findall(r"[a-z]+", detection.fact.lower()))
         assert not words & JUDGEMENT_WORDS, (detector_id, detection.fact)
-    assert set(firing) == set(BY_ID), "a registered detector has no case here"
+    # The detectors that read traces, and `small_skill`, have their cases
+    # and the same check in `test_trace_detectors.py`.
+    assert set(firing) | set(TRACE_FIRING) == set(BY_ID), (
+        "a registered detector has no case"
+    )
 
 
 def test_every_registered_detector_has_a_unique_id():
@@ -247,7 +299,7 @@ def test_every_threshold_has_a_source_comment():
             assert lines[node.end_lineno].lstrip().startswith("#"), target.id
             text = getattr(thresholds, f"{target.id}_SOURCE", "")
             assert isinstance(text, str) and text.strip(), f"{target.id}_SOURCE"
-    assert len(names) == 5
+    assert len(names) == 12
 
 
 # ---- old_model: the release date against the run date ----
