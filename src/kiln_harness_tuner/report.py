@@ -921,7 +921,7 @@ def render_rag_appendix(status: RunStatus) -> str:
 
 
 MISSING_EVALS_APPENDIX_HEADING = "## Issues with no eval (code-computed)"
-KILN_EVALS_DOCS_URL = "https://docs.kiln.tech/docs/evaluations"
+KILN_EVALS_DOCS_URL = "https://docs.kiln.app/docs/evaluations"
 # A bound on the report-time issue read on either path: a Kiln server that
 # hangs must not hold the report back.
 ISSUE_READ_TIMEOUT_SECS = 60.0
