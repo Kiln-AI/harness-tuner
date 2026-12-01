@@ -373,11 +373,15 @@ class TestTheMcpServers:
         assert "OPENAI_API_KEY" not in env
 
 
-def skill(folder: Path) -> Path:
-    """A skill folder holding a SKILL.md; returns the file."""
+def skill(folder: Path, name: str | None = None) -> Path:
+    """A skill folder holding a SKILL.md; returns the file. The skill's name
+    is the folder name unless `name` is given."""
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "SKILL.md"
-    path.write_text(f"---\nname: {folder.name}\ndescription: d\n---\n")
+    path.write_text(
+        f"---\nname: {name or folder.name}\ndescription: d\n---\n",
+        encoding="utf-8",
+    )
     return path
 
 
@@ -559,7 +563,9 @@ class TestTheUserSkills:
     def test_a_path_that_is_not_utf8_is_skipped(self, tmp_path, agent_cli_homes):
         root = agent_cli_homes / ".agents" / "skills"
         good = skill(root / "good")
-        skill(root / os.fsdecode(b"bad-\xff"))
+        # The folder name is not valid UTF-8. The file content is: a name
+        # with a lone surrogate cannot be written as UTF-8 text.
+        skill(root / os.fsdecode(b"bad-\xff"), name="bad")
         own = agents_dir(tmp_path) / ".agents" / "skills"
         assert disabled_user_skills(own) == [{"path": str(good), "enabled": False}]
 
