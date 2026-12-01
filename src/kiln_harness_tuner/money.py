@@ -9,13 +9,14 @@ from __future__ import annotations
 import math
 
 
-def usd(value: float) -> str:
-    """`$0.0123` at one cent and above (four decimals), and two
-    significant digits below it: `$0.000053`. Zero is `$0`."""
+def usd(value: float, decimals: int = 4) -> str:
+    """`$0.0123` at one cent and above (`decimals` decimals, four by
+    default), and two significant digits below it: `$0.000053`. Zero is
+    `$0`."""
     if value == 0:
         return "$0"
     size = abs(value)
     if size >= 0.01:
-        return f"${value:.4f}"
+        return f"${value:.{decimals}f}"
     decimals = 1 - math.floor(math.log10(size))
     return f"${value:.{decimals}f}"

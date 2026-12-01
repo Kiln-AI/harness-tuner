@@ -71,6 +71,7 @@ from dataclasses import dataclass, field
 from statistics import median
 from typing import Any
 
+from kiln_harness_tuner import money
 from kiln_harness_tuner.estimate import (
     FAIL,
     NAMED,
@@ -500,7 +501,9 @@ def inconclusive(ev: Evidence) -> str:
 
 def capped_line(usd: float, ev: Evidence) -> str:
     """ "capped at $4.00 after 17 items: inconclusive — net +2/−0 so far"."""
-    return f"capped at ${usd:.2f} after {ev.judged_n} items: {inconclusive(ev)}"
+    return (
+        f"capped at {money.usd(usd, 2)} after {ev.judged_n} items: {inconclusive(ev)}"
+    )
 
 
 def run_budget_line(left: float, ev: Evidence) -> str:
