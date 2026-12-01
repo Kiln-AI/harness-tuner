@@ -74,6 +74,7 @@ from kiln_harness_tuner.budget import hard_max_usd, remaining_run_budget
 from kiln_harness_tuner.detectability import comparable_specs
 from kiln_harness_tuner.kiln import KilnError
 from kiln_harness_tuner.latency import task_cost_of_eval_run
+from kiln_harness_tuner.money import usd
 from kiln_harness_tuner.noise import (
     NOISE_NAME_PREFIX,
     _EvalSample,
@@ -354,7 +355,7 @@ async def run_repeat(
         line=(
             f"repeat {item.id}: {unique} train item(s) driven again on a clone"
             f" of {item.rc_id} and judged on {len(samples)} eval(s) — estimate"
-            f" ${total:.2f} (${drive:.4f}/drive, ${judge:.4f}/judgment, from"
+            f" ${total:.2f} ({usd(drive)}/drive, {usd(judge)}/judgment, from"
             " the stored rows)"
         ),
     )

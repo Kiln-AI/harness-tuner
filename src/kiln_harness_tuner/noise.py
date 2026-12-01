@@ -78,6 +78,7 @@ from kiln_harness_tuner.detectability import comparable_specs, fewest_wins, scor
 from kiln_harness_tuner.kiln import KilnError
 from kiln_harness_tuner.kiln_names import agent_provenance, kiln_name
 from kiln_harness_tuner.latency import task_cost_of_eval_run
+from kiln_harness_tuner.money import usd
 from kiln_harness_tuner.provider_errors import ProviderQuotaError
 from kiln_harness_tuner.schemas import PROVIDER_LANE, NoiseCheckResult, NoiseRow
 
@@ -435,7 +436,7 @@ async def run_noise_check(ctx: Ctx, rc_id: str) -> NoiseCheckResult:
             f"noise check: {unique} train item(s) re-driven on a clone of {rc_id}"
             f" and judged on {len(samples)} eval(s), {len(configs)} re-judged"
             f" on a copy of the judge — estimate ${total:.2f}"
-            f" (${drive:.4f}/drive, ${judge:.4f}/judgment, from the stored rows)"
+            f" ({usd(drive)}/drive, {usd(judge)}/judgment, from the stored rows)"
         ),
     )
     left = remaining_run_budget(ctx)
