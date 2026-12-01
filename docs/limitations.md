@@ -290,8 +290,9 @@ does not, the cost is not measured either: the run config cannot win under
 leave the sub-agent's calls out. A failed sub-agent call, and a code tool
 whose allowlist holds a sub-agent, count as sub-agent calls for both
 numbers. A failed call that spent nothing withholds the cost too: code
-cannot tell it from an earlier Kiln. A "Keep it." arm that calls a
-sub-agent is never promoted on a tie: its latency is not measured. Each
+cannot tell it from an earlier Kiln. A "Keep it." arm that adds a
+sub-agent or a RAG tool is never promoted on a tie: its latency, and for
+RAG its cost too, is not measured. Each
 experiment's record, and the report's `## Sub-agents (code-computed)`
 section, say what was measured.
 

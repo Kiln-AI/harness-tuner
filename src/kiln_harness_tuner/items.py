@@ -926,7 +926,7 @@ async def _sub_agent_tools(ctx: Ctx, rc_id: str) -> tuple[str, ...]:
         return ()
 
 
-async def _adds_sub_agent(ctx: Ctx, parent_rc_id: str, rc_id: str) -> bool:
+async def adds_sub_agent(ctx: Ctx, parent_rc_id: str, rc_id: str) -> bool:
     """Can the arm call a sub-agent that its parent cannot: a new
     `kiln_task::` tool, or a new code tool whose allowlist reaches one
     (`sub_agents.read_sub_agent_reach`)? A run config whose tools cannot be
@@ -1163,7 +1163,7 @@ async def _execute_plan_item(
             *([unmeasured.RAG] if rag is not None else []),
             *(
                 [unmeasured.SUB_AGENT]
-                if await _adds_sub_agent(ctx, parent_rc_id, rc_id)
+                if await adds_sub_agent(ctx, parent_rc_id, rc_id)
                 else []
             ),
         ]

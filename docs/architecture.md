@@ -3480,12 +3480,16 @@ So a run config that calls a sub-agent can never win under `--objective
 speed`. Under `--objective cost` it can win only on a Kiln that writes the
 sub-agent's usage in the run (Kiln-AI/Kiln#2077 and later).
 
-**Promotion on a tie** (`tie.metric_reasons`, section 9). Its "not worse"
-test needs a complete paired comparison of cost and latency on val. The
-latency of a candidate that calls a sub-agent is withheld, so its
-comparison is incomplete, and the test refuses the tie: a "Keep it." arm
-that calls a sub-agent is never promoted on a tie. It is promoted only
-when it wins.
+**Promotion on a tie** (`tie.unmeasured_reasons`, section 9). Its "not
+worse" test needs a cost and a latency on val that hold all the work of the
+candidate. Before the paired pass, code reads the run configs of the
+baseline and the candidate. A candidate that adds or replaces a sub-agent
+(its latency is left out) or a RAG tool (its cost and latency leave out
+each search) is refused, and no drive is paid for. A candidate that keeps
+the baseline's RAG tool is not refused: both sides leave out the same
+searches. When the run configs cannot be read, the tie is refused. So a
+"Keep it." arm that adds a sub-agent or a RAG tool is never promoted on a
+tie. It is promoted only when it wins.
 
 **The owner's tool lock** (section 17). A run config that drops a locked
 tool is refused, so a locked tool cannot move out of the subject. A new
