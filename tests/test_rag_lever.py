@@ -573,6 +573,34 @@ class TestCreateRagConfig:
             assert key in registry
         assert rag_lever.created_rag_configs(gateway.s.run_dir) == [NEW_RAG]
 
+    def test_a_run_config_in_the_provenance_is_refused_before_any_write(self, tmp_path):
+        """Kiln checks the provenance only when it creates the RAG config,
+        after the new parts exist, and a part cannot be deleted. Seen live:
+        a build named the parent run config in `derived_from_ids`, Kiln
+        refused it, and the chunker, embedding and search stayed."""
+        lib = Library()
+        gateway, _k, _r = _library_gateway(tmp_path, lib)
+        body = dict(CREATE, provenance={"derived_from_ids": ["rc_base"]})
+        with pytest.raises(gw.GatewayError, match="Not a RAG config: rc_base"):
+            _run(gateway, "create_rag_config", **body)
+        assert lib.posts == []
+
+    def test_a_bad_origin_is_refused_before_any_write(self, tmp_path):
+        lib = Library()
+        gateway, _k, _r = _library_gateway(tmp_path, lib)
+        body = dict(CREATE, provenance={"origin": "loop"})
+        with pytest.raises(gw.GatewayError, match="'agent' or 'human'"):
+            _run(gateway, "create_rag_config", **body)
+        assert lib.posts == []
+
+    def test_a_provenance_with_no_origin_is_sent_as_agent(self, tmp_path):
+        lib = Library()
+        gateway, _k, _r = _library_gateway(tmp_path, lib)
+        prov = {"notes": "chunk size 256", "derived_from_ids": [OLD_RAG]}
+        _run(gateway, "create_rag_config", **dict(CREATE, provenance=prov))
+        sent = lib.posts[-1][1]["provenance"]
+        assert sent == {**prov, "origin": "agent"}
+
     def test_only_the_build_agent_creates(self, tmp_path):
         lib = Library()
         for role in ("probe", "batch_plan", "analyze_experiment_results"):
@@ -1151,3 +1179,10 @@ def test_the_rag_section_follows_fix_elsewhere_in_the_report(tmp_path):
     assert fix < rag
     for heading in (FIX_ELSEWHERE_APPENDIX_HEADING, RAG_APPENDIX_HEADING):
         assert heading.startswith("## ") and heading.endswith("(code-computed)")
+
+
+def test_the_provenance_rule_on_its_own():
+    assert rag_lever.rag_provenance(None, []) is None
+    assert rag_lever.rag_provenance({"origin": "human"}, []) == {"origin": "human"}
+    with pytest.raises(ValueError, match="must be a list"):
+        rag_lever.rag_provenance({"derived_from_ids": "r1"}, ["r1"])

@@ -1092,7 +1092,14 @@ class RagConfigCreate(In):
     tags: list[Annotated[str, Tag]] | None = Field(
         default=None, min_length=1, max_length=20
     )
-    provenance: dict[str, Any] | None = None
+    provenance: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "notes, derived_from_ids, origin. derived_from_ids names RAG"
+            " configs of the project that this one varies, never a run"
+            " config. origin is 'agent' or 'human'; left out, it is 'agent'."
+        ),
+    )
 
     @model_validator(mode="after")
     def _one_source_per_part(self) -> RagConfigCreate:

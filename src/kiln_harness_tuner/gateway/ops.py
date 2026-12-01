@@ -2725,7 +2725,8 @@ class Gateway:
 
         Every check runs before the first write (`kiln_harness_tuner.rag_lever`):
         the run's limit on RAG configs, the model rule for the extractor,
-        embedding and reranker models, that every document to index has an
+        embedding and reranker models, the provenance
+        (`rag_lever.rag_provenance`), that every document to index has an
         extraction, the index budget, and the document check. The new
         records go in the run's registry the moment each exists, so a
         create that fails half-way still names what it left."""
@@ -2804,6 +2805,13 @@ class Gateway:
             )
         # The model rule: the documents and every query go to these models.
         rag_rows = _rows(await self.call("GET", f"{project}/rag_configs"))
+        # The provenance: Kiln checks it only at the last write.
+        try:
+            provenance = rag_lever.rag_provenance(
+                req.provenance, (str(r.get("id")) for r in rag_rows)
+            )
+        except ValueError as exc:
+            raise GatewayError(str(exc)) from exc
         in_use = rag_lever.in_use_pairs(rag_rows, own)
         for role, pair in (
             ("extractor", rag_lever._pair(extractor)),
@@ -2948,8 +2956,8 @@ class Gateway:
             "reranker_config_id": reranker_id,
             "tags": req.tags,
         }
-        if req.provenance is not None:
-            rag_body["provenance"] = req.provenance
+        if provenance is not None:
+            rag_body["provenance"] = provenance
         try:
             row = await self.call(
                 "POST", f"{project}/rag_configs/create_rag_config", body=rag_body
