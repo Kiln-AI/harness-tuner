@@ -33,7 +33,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://kiln.tech"
+Homepage = "https://kiln.app"
 Repository = "https://github.com/Kiln-AI/harness-tuner"
 
 [project.scripts]
