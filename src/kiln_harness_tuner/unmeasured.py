@@ -24,6 +24,10 @@ that calls a sub-agent is a lower bound):
 2. **On the record and in the analysis table.** Under `quality` the arm is
    measured. A metric that the lever leaves out has no number on the rows
    and the bundle, and the record has the line (`Unmeasured.line`).
+3. **At a promotion on a tie.** The tie test needs "not worse" on cost
+   and on latency. A candidate that adds or replaces such a tool against
+   the baseline is refused before the paired pass
+   (`tie.unmeasured_reasons`, `orchestrator._settle_tie`).
 
 The wording is the same for both levers: "<metrics> not measured: <why>".
 """

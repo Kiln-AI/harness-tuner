@@ -33,7 +33,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import Any, NamedTuple, Protocol
 
-from kiln_harness_tuner import tie
+from kiln_harness_tuner import tie, unmeasured
 from kiln_harness_tuner.analysis import (
     BINARY_SCORE_TYPES,
     RATING_SCORE_TYPES,
@@ -80,6 +80,7 @@ from kiln_harness_tuner.integrity import (
 )
 from kiln_harness_tuner.items import (
     LOOP_DISPATCH_BACKOFFS,
+    adds_sub_agent,
     apply_defect_guard,
     call_with_retries,
     drop_eval_building_items,
@@ -167,6 +168,7 @@ from kiln_harness_tuner.quarantine import (
     task_dirs,
 )
 from kiln_harness_tuner.quarantine import eval_ids as quarantine_eval_ids
+from kiln_harness_tuner.rag_lever import added_tools as added_rag_tools
 from kiln_harness_tuner.rag_lever import close_rag_configs
 from kiln_harness_tuner.reconcile import reconcile
 from kiln_harness_tuner.restrictions import (
@@ -2000,6 +2002,31 @@ def _tie_only(table: CandidateValTable) -> bool:
     return table.tie is not None and table.tie.gain_unverified is not None
 
 
+async def _tie_unmeasured_reasons(
+    ctx: Ctx, baseline_rc_id: str, rc_id: str
+) -> list[str]:
+    """Why the tie test cannot judge the cost or the latency of `rc_id`:
+    against the baseline, it adds or replaces a RAG tool (cost and latency
+    leave out each search) or a sub-agent (latency leaves out its time).
+    Empty when it adds neither. Fails closed: when the run configs cannot
+    be read, the tie is refused."""
+    try:
+        rows = {str(r.get("id")): r for r in await task_run_configs(ctx)}
+    except KilnError as exc:
+        ctx.log.event("tie_tools_unreadable", rc_id=rc_id, error=repr(exc)[:200])
+        return [f"cost and latency: the run configs could not be read ({exc})"[:300]]
+    if rc_id not in rows:
+        return ["cost and latency: the candidate's run config is not listed"]
+    baseline = (rows.get(baseline_rc_id) or {}).get("run_config_properties")
+    candidate = rows[rc_id].get("run_config_properties")
+    levers: list[unmeasured.Unmeasured] = []
+    if added_rag_tools(baseline, candidate):
+        levers.append(unmeasured.RAG)
+    if await adds_sub_agent(ctx, baseline_rc_id, rc_id):
+        levers.append(unmeasured.SUB_AGENT)
+    return tie.unmeasured_reasons(levers)
+
+
 async def _settle_tie(
     ctx: Ctx,
     candidates: list[GateCandidate],
@@ -2020,7 +2047,11 @@ async def _settle_tie(
        allowance, pooled net items at least zero;
     2. on cost and on latency, from one paired drive pass on a fixed val
        sample (`_speed_val_pass`, the pass of the speed objective), paid
-       only for the candidates that passed 1 (`tie.metric_reasons`).
+       only for the candidates that passed 1 (`tie.metric_reasons`). A
+       candidate that adds or replaces, against the baseline, a tool whose
+       work a run's usage leaves out (a RAG tool, a sub-agent:
+       `kiln_harness_tuner.unmeasured`) is refused before that pass
+       (`tie.unmeasured_reasons`): its numbers on that metric are too low.
 
     Code decides all of it. The run applies at most
     `tie.MAX_TIE_PROMOTIONS` such promotions. Returns the decision to apply:
@@ -2049,6 +2080,10 @@ async def _settle_tie(
             table.tie.reasons = [table.tie.blocked]
             continue
         table.tie.reasons = tie.quality_reasons(table, weights, ctx.train_noise)
+        if not table.tie.reasons:
+            table.tie.reasons = await _tie_unmeasured_reasons(
+                ctx, baseline_rc_id, table.rc_id
+            )
         if not table.tie.reasons:
             passing.append(table)
     if passing:
