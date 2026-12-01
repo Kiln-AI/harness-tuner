@@ -554,14 +554,14 @@ promotion pass together with the planner's `promotion_candidate` intent.
   (dedup at ingestion — list existing `issue` memories first), `lesson` /
   `dead_end` at the moment of learning, and `record_external_defect` for a
   defect outside the harness. All train-derived. Load the
-  **`memory`** skill for conventions.
+  **`kiln-harness-tuner-memory`** skill for conventions.
 - **If a discovery memory write fails, disclose it**: record the failure
   and the intended content in `findings` — the run record must carry the
   finding even when the API write didn't.
 
 ## Related
 
-`memory` (tags, write discipline) · `kiln-harness-tuner-gateway` (operation detail — fields,
+`kiln-harness-tuner-memory` (tags, write discipline) · `kiln-harness-tuner-gateway` (operation detail — fields,
 body fields, response shapes for every Kiln endpoint) · `kiln-harness-tuner-experiment-build` +
 `references/merging.md` (what was built; merge attribution) ·
 `kiln-harness-tuner-batch-selection` (who reads your record next wave).

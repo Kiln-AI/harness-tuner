@@ -36,6 +36,7 @@ from kiln_harness_tuner.dispatch.opencode_cli import (
     user_skill_clashes,
 )
 from kiln_harness_tuner.gateway.ops import GATEWAY_SERVER
+from kiln_harness_tuner.install_agents import FORMER_SKILL_NAMES, install_for_run
 from kiln_harness_tuner.paths import StatePaths
 from kiln_harness_tuner.provider_errors import ProviderQuotaError
 from kiln_harness_tuner.schemas import TargetBlock
@@ -233,15 +234,21 @@ class TestThePermissions:
         and leaves a denied skill out of the session's list."""
         skills = agents_dir(tmp_path) / ".agents" / "skills"
         for folder, front in (
-            ("memory", "---\nname: memory\ndescription: d\n---\nbody\n"),
-            ("kiln-api", "---\nname: 'kiln-api'\ndescription: d\n---\n"),
+            (
+                "kiln-harness-tuner-memory",
+                "---\nname: kiln-harness-tuner-memory\ndescription: d\n---\nbody\n",
+            ),
+            (
+                "kiln-harness-tuner-api",
+                "---\nname: 'kiln-harness-tuner-api'\ndescription: d\n---\n",
+            ),
             ("no-front-matter", "just text\n"),
         ):
             (skills / folder).mkdir()
             (skills / folder / "SKILL.md").write_text(front)
         (skills / "not-a-skill").mkdir()  # no SKILL.md
         # A user skill of the same name, and one the run does not have.
-        for name in ("memory", "user-only"):
+        for name in ("kiln-harness-tuner-memory", "user-only"):
             user = agent_cli_homes / ".claude" / "skills" / name
             user.mkdir(parents=True)
             (user / "SKILL.md").write_text(f"---\nname: {name}\n---\n")
@@ -249,8 +256,8 @@ class TestThePermissions:
         permission = config_of(dispatcher._argv("batch_plan", label="b"))["permission"]
         assert permission["skill"] == {
             "*": "deny",
-            "kiln-api": "allow",
-            "memory": "allow",
+            "kiln-harness-tuner-api": "allow",
+            "kiln-harness-tuner-memory": "allow",
             "no-front-matter": "allow",
         }
         assert list(permission["skill"])[0] == "*"
@@ -259,15 +266,22 @@ class TestThePermissions:
         dispatcher, _ = make(tmp_path, [])
         skills = agents_dir(tmp_path) / ".agents" / "skills"
         assert run_skill_names(skills) == []
-        (skills / "memory").mkdir()
-        (skills / "memory" / "SKILL.md").write_text("---\nname: memory\n---\n")
+        (skills / "kiln-harness-tuner-memory").mkdir()
+        (skills / "kiln-harness-tuner-memory" / "SKILL.md").write_text(
+            "---\nname: kiln-harness-tuner-memory\n---\n"
+        )
         permission = config_of(dispatcher._argv("batch_plan", label="b"))["permission"]
-        assert permission["skill"] == {"*": "deny", "memory": "allow"}
+        assert permission["skill"] == {
+            "*": "deny",
+            "kiln-harness-tuner-memory": "allow",
+        }
 
     def test_a_no_tool_role_gets_no_skill(self, tmp_path):
         skills = agents_dir(tmp_path) / ".agents" / "skills"
-        (skills / "memory").mkdir()
-        (skills / "memory" / "SKILL.md").write_text("---\nname: memory\n---\n")
+        (skills / "kiln-harness-tuner-memory").mkdir()
+        (skills / "kiln-harness-tuner-memory" / "SKILL.md").write_text(
+            "---\nname: kiln-harness-tuner-memory\n---\n"
+        )
         dispatcher, _ = make(tmp_path, [])
         permission = config_of(dispatcher._argv("integrity_review", label="i"))[
             "permission"
@@ -415,32 +429,38 @@ class TestUserSkillClashes:
 
     def run_skills(self, tmp_path) -> Path:
         skills = agents_dir(tmp_path) / ".agents" / "skills"
-        write_skill(skills / "memory")
-        write_skill(skills / "kiln-api")
+        write_skill(skills / "kiln-harness-tuner-memory")
+        write_skill(skills / "kiln-harness-tuner-api")
         return skills
 
     @pytest.mark.parametrize(
         "where",
         [
-            ".claude/skills/memory",
-            ".agents/skills/memory",
-            ".agents/skills/nested/deeper/memory",
-            ".config/opencode/skills/memory",
-            ".config/opencode/skill/memory",
-            ".opencode/skills/memory",
+            ".claude/skills/kiln-harness-tuner-memory",
+            ".agents/skills/kiln-harness-tuner-memory",
+            ".agents/skills/nested/deeper/kiln-harness-tuner-memory",
+            ".config/opencode/skills/kiln-harness-tuner-memory",
+            ".config/opencode/skill/kiln-harness-tuner-memory",
+            ".opencode/skills/kiln-harness-tuner-memory",
         ],
     )
     def test_a_user_skill_of_the_same_name_is_found(
         self, tmp_path, agent_cli_homes, where
     ):
         skills = self.run_skills(tmp_path)
-        user = write_skill(agent_cli_homes / where, name="memory")
-        assert user_skill_clashes(skills, agents_dir(tmp_path)) == [("memory", user)]
+        user = write_skill(agent_cli_homes / where, name="kiln-harness-tuner-memory")
+        assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
+            ("kiln-harness-tuner-memory", user)
+        ]
 
     def test_the_name_is_the_front_matter_name(self, tmp_path, agent_cli_homes):
         skills = self.run_skills(tmp_path)
-        user = write_skill(agent_cli_homes / ".agents/skills/other", name="kiln-api")
-        assert user_skill_clashes(skills, agents_dir(tmp_path)) == [("kiln-api", user)]
+        user = write_skill(
+            agent_cli_homes / ".agents/skills/other", name="kiln-harness-tuner-api"
+        )
+        assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
+            ("kiln-harness-tuner-api", user)
+        ]
 
     def test_the_config_folders_from_the_environment(
         self, tmp_path, agent_cli_homes, monkeypatch
@@ -448,22 +468,26 @@ class TestUserSkillClashes:
         skills = self.run_skills(tmp_path)
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
         monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path / "oc"))
-        first = write_skill(tmp_path / "xdg/opencode/skills/memory")
-        second = write_skill(tmp_path / "oc/skill/kiln-api")
+        first = write_skill(tmp_path / "xdg/opencode/skills/kiln-harness-tuner-memory")
+        second = write_skill(tmp_path / "oc/skill/kiln-harness-tuner-api")
         # Not read: XDG_CONFIG_HOME moves the config folder.
-        write_skill(agent_cli_homes / ".config/opencode/skills/memory")
+        write_skill(
+            agent_cli_homes / ".config/opencode/skills/kiln-harness-tuner-memory"
+        )
         assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
-            ("memory", first),
-            ("kiln-api", second),
+            ("kiln-harness-tuner-memory", first),
+            ("kiln-harness-tuner-api", second),
         ]
 
     def test_a_folder_above_the_agents_folder(self, tmp_path):
         skills = self.run_skills(tmp_path)
-        user = write_skill(tmp_path / "state" / ".opencode" / "skills" / "memory")
-        other = write_skill(tmp_path / ".claude" / "skills" / "kiln-api")
+        user = write_skill(
+            tmp_path / "state" / ".opencode" / "skills" / "kiln-harness-tuner-memory"
+        )
+        other = write_skill(tmp_path / ".claude" / "skills" / "kiln-harness-tuner-api")
         assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
-            ("kiln-api", other),
-            ("memory", user),
+            ("kiln-harness-tuner-api", other),
+            ("kiln-harness-tuner-memory", user),
         ]
 
     def test_no_clash(self, tmp_path, agent_cli_homes):
@@ -471,33 +495,62 @@ class TestUserSkillClashes:
         write_skill(agent_cli_homes / ".claude/skills/user-only")
         # A link to the run's own skill is the run's skill.
         (agent_cli_homes / ".agents" / "skills").mkdir(parents=True)
-        (agent_cli_homes / ".agents" / "skills" / "memory").symlink_to(
-            skills / "memory", target_is_directory=True
-        )
+        (
+            agent_cli_homes / ".agents" / "skills" / "kiln-harness-tuner-memory"
+        ).symlink_to(skills / "kiln-harness-tuner-memory", target_is_directory=True)
         assert user_skill_clashes(skills, agents_dir(tmp_path)) == []
 
     def test_opencodes_own_switches(self, tmp_path, agent_cli_homes, monkeypatch):
         skills = self.run_skills(tmp_path)
-        write_skill(agent_cli_homes / ".claude/skills/memory")
-        agents = write_skill(agent_cli_homes / ".agents/skills/memory")
-        config = write_skill(agent_cli_homes / ".config/opencode/skills/kiln-api")
+        write_skill(agent_cli_homes / ".claude/skills/kiln-harness-tuner-memory")
+        agents = write_skill(
+            agent_cli_homes / ".agents/skills/kiln-harness-tuner-memory"
+        )
+        config = write_skill(
+            agent_cli_homes / ".config/opencode/skills/kiln-harness-tuner-api"
+        )
         monkeypatch.setenv("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "1")
         assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
-            ("memory", agents),
-            ("kiln-api", config),
+            ("kiln-harness-tuner-memory", agents),
+            ("kiln-harness-tuner-api", config),
         ]
         monkeypatch.setenv("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true")
         assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
-            ("kiln-api", config)
+            ("kiln-harness-tuner-api", config)
         ]
+
+    async def test_the_real_skills_do_not_clash_with_their_former_names(
+        self, tmp_path, agent_cli_homes
+    ):
+        """The reason for the prefix: a user skill with the former name of a
+        run skill does not stop the run. A user skill with a name now still
+        does."""
+        installed = install_for_run("opencode", tmp_path / "state" / "agents", "0.1.0")
+        assert installed == agents_dir(tmp_path)
+        skills = installed / ".agents" / "skills"
+        for old in FORMER_SKILL_NAMES:
+            for where in (".claude/skills", ".config/opencode/skills"):
+                write_skill(agent_cli_homes / where / old)
+        assert user_skill_clashes(skills, installed) == []
+        dispatcher, runner = make(tmp_path, [ok_proc(opencode_events(CLI_CHECK_WORD))])
+        await dispatcher.check_cli("opencode run")
+        assert len(runner.calls) == 1
+
+        new = FORMER_SKILL_NAMES["memory"]
+        user = write_skill(agent_cli_homes / ".claude/skills" / new)
+        assert user_skill_clashes(skills, installed) == [(new, user)]
+        with pytest.raises(PreflightError, match="harness-tuner-install-agents"):
+            await dispatcher.check_cli("opencode run")
 
     async def test_the_start_up_check_refuses_a_clash(self, tmp_path, agent_cli_homes):
         self.run_skills(tmp_path)
-        user = write_skill(agent_cli_homes / ".config/opencode/skills/memory")
+        user = write_skill(
+            agent_cli_homes / ".config/opencode/skills/kiln-harness-tuner-memory"
+        )
         dispatcher, runner = make(tmp_path, [])
         with pytest.raises(PreflightError) as caught:
             await dispatcher.check_cli("opencode run")
-        assert f"memory: {user}" in str(caught.value)
+        assert f"kiln-harness-tuner-memory: {user}" in str(caught.value)
         assert "fix: rename or move" in str(caught.value)
         assert runner.calls == []  # no session was started
 

@@ -2612,8 +2612,8 @@ class TestTheUsersMemoryFiles:
             agents / "AGENTS.md",
             agents / ".claude" / "CLAUDE.md",
             agents / ".claude" / "rules" / "r.md",
-            agents / ".claude" / "skills" / "memory" / "SKILL.md",
-            agents / ".agents" / "skills" / "memory" / "SKILL.md",
+            agents / ".claude" / "skills" / "kiln-harness-tuner-memory" / "SKILL.md",
+            agents / ".agents" / "skills" / "kiln-harness-tuner-memory" / "SKILL.md",
         ):
             assert not excluded(excludes, own), own
 

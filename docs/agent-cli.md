@@ -301,7 +301,8 @@ worth, so the decision is informed.
   plugins with it (the 14 skills of the run and 20 built-in skills). On an
   earlier day, four of the run's skill names were also user skills there, and
   two of the run's skills lost their descriptions to the listing's size
-  limit.
+  limit. Those four names had no prefix then. Now each run skill has the
+  prefix `kiln-harness-tuner-`.
 - **Transcript copying, redacted.** Every session's transcript is copied to
   `<state>/traces/`, through a redactor that blanks known credential shapes —
   an agent's tool result can carry whatever it read, including a configuration
@@ -630,6 +631,10 @@ What else differs:
   `.opencode` above the agents folder and `$OPENCODE_CONFIG_DIR`. It obeys
   `OPENCODE_DISABLE_EXTERNAL_SKILLS` and
   `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS`. Fix: rename or move the user skill.
+  Each run skill has the prefix `kiln-harness-tuner-`, so a user skill has
+  such a name only when it is a copy of one. The check stays for that case.
+  Its message says so: such a copy is probably one that
+  `harness-tuner-install-agents --dest` wrote, and you can remove it.
   OpenCode takes its project folder from the `PWD` variable, not
   from the working directory of its process. So every session gets its
   workspace twice: as `--dir <workspace>`, as Codex gets `-C`, and as

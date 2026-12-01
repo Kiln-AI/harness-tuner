@@ -354,7 +354,7 @@ names a held-out split (`val`, `test`, `val_…`, `test_…`, `holdout…`, `hel
 `val` record is not listed or fetched, except by the promotion agent and
 the report writer. The memory operations refuse a record with the `val`
 tag or the `baseline` tag. They also refuse any change to the `baseline`
-record. Only the loop's code writes these records. The `memory` skill says
+record. Only the loop's code writes these records. The `kiln-harness-tuner-memory` skill says
 what to write.
 
 **A defect outside the harness** (batch_plan, analyze_experiment_results).
@@ -536,7 +536,7 @@ this skill names every operation. No test checks this table.
 
 ## Related
 
-`memory` (what to write, and the record kinds) · `kiln-harness-tuner-batch-selection`
+`kiln-harness-tuner-memory` (what to write, and the record kinds) · `kiln-harness-tuner-batch-selection`
 · `kiln-harness-tuner-experiment-build` · `kiln-harness-tuner-experiment-analysis` ·
 `kiln-harness-tuner-probe` · `kiln-harness-tuner-promote` · `kiln-harness-tuner-report` ·
 `kiln-harness-tuner-baseline-review`

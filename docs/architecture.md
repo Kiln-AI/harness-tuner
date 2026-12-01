@@ -2496,8 +2496,9 @@ is paid for it; unverified is logged (`lever_unverified`) and shown on the
 candidate's line, and the candidate goes on. The same check runs on an
 arm's timing drives. Every result is recorded in task memory with the
 `screen` tag (`SCREEN DEAD END: …` as a `dead_end`, `SCREEN
-SURVIVOR: …` as a `lesson`; the content shape is in the memory skill). At
-run start `load_prior_screening` reads them back: the planner gets them as
+SURVIVOR: …` as a `lesson`; the content shape is in the
+`kiln-harness-tuner-memory` skill). At run start `load_prior_screening`
+reads them back: the planner gets them as
 `prior_screening_results` (marked `prior_run`, with run id and date;
 latency from another window is orientation only), and `screened_rcs` is
 restored for each survivor screened on every eval the task still has whose
