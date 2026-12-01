@@ -22,13 +22,18 @@ from test_dispatch_claude_cli import (
 
 from kiln_harness_tuner.cli import GATEWAY_MODULE, render_run_configs
 from kiln_harness_tuner.dispatch.base import AgentDispatcher
-from kiln_harness_tuner.dispatch.claude_cli import SubprocessResult
+from kiln_harness_tuner.dispatch.claude_cli import (
+    CLI_CHECK_WORD,
+    PreflightError,
+    SubprocessResult,
+)
 from kiln_harness_tuner.dispatch.opencode_cli import (
     MCP_TIMEOUT_MS,
     OpenCodeCliDispatcher,
     path_patterns,
     read_opencode_output,
     run_skill_names,
+    user_skill_clashes,
 )
 from kiln_harness_tuner.gateway.ops import GATEWAY_SERVER
 from kiln_harness_tuner.paths import StatePaths
@@ -391,6 +396,119 @@ class TestThePermissions:
         ]
         assert read["state/runs/r1/scratch/b/**"] == "allow"
         assert read["state/agents/opencode/0.1.0/.agents/skills/**"] == "allow"
+
+
+def write_skill(folder: Path, name: str | None = None) -> Path:
+    """A skill folder holding a SKILL.md named `name` (else the folder's
+    name); returns the file."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "SKILL.md"
+    path.write_text(f"---\nname: {name or folder.name}\ndescription: d\n---\n")
+    return path
+
+
+class TestUserSkillClashes:
+    """OpenCode keeps one skill per name, and which copy it keeps changes
+    from start to start (opencode 1.19.3). The `skill` rule is by name. So a
+    user skill with a run skill's name could take the run skill's place: the
+    start-up check refuses it."""
+
+    def run_skills(self, tmp_path) -> Path:
+        skills = agents_dir(tmp_path) / ".agents" / "skills"
+        write_skill(skills / "memory")
+        write_skill(skills / "kiln-api")
+        return skills
+
+    @pytest.mark.parametrize(
+        "where",
+        [
+            ".claude/skills/memory",
+            ".agents/skills/memory",
+            ".agents/skills/nested/deeper/memory",
+            ".config/opencode/skills/memory",
+            ".config/opencode/skill/memory",
+            ".opencode/skills/memory",
+        ],
+    )
+    def test_a_user_skill_of_the_same_name_is_found(
+        self, tmp_path, agent_cli_homes, where
+    ):
+        skills = self.run_skills(tmp_path)
+        user = write_skill(agent_cli_homes / where, name="memory")
+        assert user_skill_clashes(skills, agents_dir(tmp_path)) == [("memory", user)]
+
+    def test_the_name_is_the_front_matter_name(self, tmp_path, agent_cli_homes):
+        skills = self.run_skills(tmp_path)
+        user = write_skill(agent_cli_homes / ".agents/skills/other", name="kiln-api")
+        assert user_skill_clashes(skills, agents_dir(tmp_path)) == [("kiln-api", user)]
+
+    def test_the_config_folders_from_the_environment(
+        self, tmp_path, agent_cli_homes, monkeypatch
+    ):
+        skills = self.run_skills(tmp_path)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path / "oc"))
+        first = write_skill(tmp_path / "xdg/opencode/skills/memory")
+        second = write_skill(tmp_path / "oc/skill/kiln-api")
+        # Not read: XDG_CONFIG_HOME moves the config folder.
+        write_skill(agent_cli_homes / ".config/opencode/skills/memory")
+        assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
+            ("memory", first),
+            ("kiln-api", second),
+        ]
+
+    def test_a_folder_above_the_agents_folder(self, tmp_path):
+        skills = self.run_skills(tmp_path)
+        user = write_skill(tmp_path / "state" / ".opencode" / "skills" / "memory")
+        other = write_skill(tmp_path / ".claude" / "skills" / "kiln-api")
+        assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
+            ("kiln-api", other),
+            ("memory", user),
+        ]
+
+    def test_no_clash(self, tmp_path, agent_cli_homes):
+        skills = self.run_skills(tmp_path)
+        write_skill(agent_cli_homes / ".claude/skills/user-only")
+        # A link to the run's own skill is the run's skill.
+        (agent_cli_homes / ".agents" / "skills").mkdir(parents=True)
+        (agent_cli_homes / ".agents" / "skills" / "memory").symlink_to(
+            skills / "memory", target_is_directory=True
+        )
+        assert user_skill_clashes(skills, agents_dir(tmp_path)) == []
+
+    def test_opencodes_own_switches(self, tmp_path, agent_cli_homes, monkeypatch):
+        skills = self.run_skills(tmp_path)
+        write_skill(agent_cli_homes / ".claude/skills/memory")
+        agents = write_skill(agent_cli_homes / ".agents/skills/memory")
+        config = write_skill(agent_cli_homes / ".config/opencode/skills/kiln-api")
+        monkeypatch.setenv("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "1")
+        assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
+            ("memory", agents),
+            ("kiln-api", config),
+        ]
+        monkeypatch.setenv("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true")
+        assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
+            ("kiln-api", config)
+        ]
+
+    async def test_the_start_up_check_refuses_a_clash(self, tmp_path, agent_cli_homes):
+        self.run_skills(tmp_path)
+        user = write_skill(agent_cli_homes / ".config/opencode/skills/memory")
+        dispatcher, runner = make(tmp_path, [])
+        with pytest.raises(PreflightError) as caught:
+            await dispatcher.check_cli("opencode run")
+        assert f"memory: {user}" in str(caught.value)
+        assert "fix: rename or move" in str(caught.value)
+        assert runner.calls == []  # no session was started
+
+    async def test_the_start_up_check_runs_without_a_clash(
+        self, tmp_path, agent_cli_homes
+    ):
+        self.run_skills(tmp_path)
+        write_skill(agent_cli_homes / ".config/opencode/skills/user-only")
+        dispatcher, runner = make(tmp_path, [ok_proc(opencode_events(CLI_CHECK_WORD))])
+        await dispatcher.check_cli("opencode run")
+        assert len(runner.calls) == 1
 
 
 class TestTheMcpServers:

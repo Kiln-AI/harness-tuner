@@ -295,12 +295,13 @@ worth, so the decision is informed.
   `--settings`, so a `--settings` in the `--agent-cli` options would have
   no effect. The start refuses it (section 9). `--bare` is
   not used, because it changes the sign-in. `--disable-slash-commands` is
-  not used, because it also turns off the run's own skills. Worth: on one machine a
-  session listed 236 skills and 9 plugins before, and lists 36 skills and
-  Claude Code's 3 built-in plugins after (the 14 skills of the run and
-  Claude Code's built-in skills). Four of the run's skill names were also user
-  skills, and two of the run's skills lost their descriptions to the
-  listing's size limit.
+  not used, because it also turns off the run's own skills. Worth: with
+  Claude Code 2.1.332, on one machine, a session listed 235 skills and 11
+  plugins without the flag, and 34 skills and Claude Code's 5 built-in
+  plugins with it (the 14 skills of the run and 20 built-in skills). On an
+  earlier day, four of the run's skill names were also user skills there, and
+  two of the run's skills lost their descriptions to the listing's size
+  limit.
 - **Transcript copying, redacted.** Every session's transcript is copied to
   `<state>/traces/`, through a redactor that blanks known credential shapes —
   an agent's tool result can carry whatever it read, including a configuration
@@ -439,8 +440,9 @@ sends one short prompt through the command, with no tools and no MCP server
 read, or answers something else, the start stops with a `PreflightError`
 that names the reason and the last lines the CLI printed. A wrong model name,
 an expired sign-in and a missing install all stop here, once, instead of as
-an `agent_crash` on every session. The MCP-lane pre-flight of section 1 then
-runs as before.
+an `agent_crash` on every session. For OpenCode, the check first looks for
+a user skill with the name of a run skill, and stops the start if it finds
+one (section 11). The MCP-lane pre-flight of section 1 then runs as before.
 
 ## 10. `CodexCliDispatcher`
 
@@ -492,10 +494,10 @@ folder. A file reached through a link is listed by both of its paths. A
 file that does not resolve (a link loop) is skipped, and so is a path that is
 not valid UTF-8, because the TOML value cannot name it. Each path is written
 as a TOML string, with its non-ASCII characters as they are. With
-codex-cli 0.162.1, a session in a folder with one project skill listed 45
-skills before (29 from `~/.agents/skills`, 11 from `~/.codex/skills`, 4
-bundled, 1 project) and 5 after (the 4 bundled skills and the project
-skill). `--strict-config` accepts the key.
+codex-cli 0.162.1, a run's workspace listed 58 skills before (29 from
+`~/.agents/skills`, 11 from `~/.codex/skills`, 4 bundled and the run's 14)
+and 18 after (the 4 bundled skills and the run's 14). `--strict-config`
+accepts the key.
 
 Codex finds skills in `.agents/skills` and instructions in `AGENTS.md`
 under its working directory. Before its first session, a run installs both
@@ -607,13 +609,27 @@ What else differs:
   `--pure` does not stop that. The `skill` rule above takes them out:
   OpenCode leaves a skill that its agent's rules deny out of the session's
   skill list, and refuses to load it. `OPENCODE_DISABLE_EXTERNAL_SKILLS` is
-  not used, because it also hides the workspace's `.agents/skills`. When a
-  user skill has the name of a run skill, OpenCode keeps the workspace's
-  copy. With opencode 1.19.3, in a folder with one project skill, a session
-  under `--pure` listed 54 skills (29 from `~/.agents/skills`, 12 from
-  `~/.claude/skills`, 11 from `~/.config/opencode`, 1 built-in, 1 project).
-  Under the `skill` rule it listed 1, the project skill. OpenCode's built-in
-  `customize-opencode` skill is denied too.
+  not used, because it also hides the workspace's `.agents/skills`. With
+  opencode 1.19.3, in a run's workspace, OpenCode found 67 skills (29 from
+  `~/.agents/skills`, 12 from `~/.claude/skills`, 11 from
+  `~/.config/opencode`, 1 built-in and the run's 14). Under the `skill` rule
+  only the run's 14 are left. OpenCode's built-in `customize-opencode` skill
+  is denied too.
+- **A user skill with a run skill's name.** The `skill` rule is by name, so
+  it cannot tell two skills of the same name apart. OpenCode keeps one skill
+  per name. It reads the skill files at the same time, and the last one read
+  wins, so the copy it keeps changes from start to start: in 30 starts of
+  opencode 1.19.3 with a user copy in `~/.config/opencode/skills`, the user
+  copy won 4 times even with the run's folder in `skills.paths`, which
+  OpenCode reads last. So the start-up check stops the run when a user skill
+  has the name of a run skill (`opencode_cli.user_skill_clashes`), and names
+  each such file. It looks where OpenCode looks: `.claude/skills` and
+  `.agents/skills` in the home folder and in each folder above the agents
+  folder (to its git root), and the `skill` and `skills` folders of
+  `$XDG_CONFIG_HOME/opencode` (`~/.config/opencode`), `~/.opencode`, each
+  `.opencode` above the agents folder and `$OPENCODE_CONFIG_DIR`. It obeys
+  `OPENCODE_DISABLE_EXTERNAL_SKILLS` and
+  `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS`. Fix: rename or move the user skill.
   OpenCode takes its project folder from the `PWD` variable, not
   from the working directory of its process. So every session gets its
   workspace twice: as `--dir <workspace>`, as Codex gets `-C`, and as
