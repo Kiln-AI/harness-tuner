@@ -29,8 +29,8 @@ the ideas that code dropped — see Step 1). You return a `BatchPlan` per
 the injected schema. You never execute
 experiments — the orchestrator dispatches builders/analyzers from your plan.
 
-Load the **`memory`** skill for the memory API, tags, and read conventions.
-Load the **`experiment-costing`** skill before Step 2: it has the spend lanes
+Load the **`kiln-harness-tuner-memory`** skill for the memory API, tags, and read conventions.
+Load the **`kiln-harness-tuner-experiment-costing`** skill before Step 2: it has the spend lanes
 and the formulas you weigh each candidate's cost with.
 
 **Kiln is reached through your gateway operations only.** Your session's
@@ -959,7 +959,7 @@ more headroom can be impossible by construction on a near-ceiling baseline.
   tokens and time — so the analysis, not the build, is the floor under a
   cheap arm. A cheap second arm costs a fraction of an
   expensive one and none of the wall clock. For actual prices, measure on THIS
-  task (`experiment-costing`): a figure from another task is not an estimate
+  task (`kiln-harness-tuner-experiment-costing`): a figure from another task is not an estimate
   for this one.
 
 ## Step 4 — Assemble the batch
@@ -1448,7 +1448,7 @@ its cost. The run then goes straight to the report.
   the chain ratchets when each wave re-emits and appends — compress instead
   of accreting: keep live deferral
   counts and still-pending conditionals, drop entries that resolved or
-  stopped mattering. (A memory-write-failure disclosure — `memory` skill —
+  stopped mattering. (A memory-write-failure disclosure — `kiln-harness-tuner-memory` skill —
   is exempt: it rides outside this budget, once, summarized, and is never
   re-carried by later waves.)
 - **`failure_notes`** — optional. One note for each failing baseline item
@@ -1490,11 +1490,11 @@ its cost. The run then goes straight to the report.
 
 ## Related
 
-`memory` (API + tags — load always) · `kiln-harness-tuner-gateway` (every Kiln operation you have, read
+`kiln-harness-tuner-memory` (API + tags — load always) · `kiln-harness-tuner-gateway` (every Kiln operation you have, read
 instead of discovered) ·
 `kiln-harness-tuner-knowledge` (**what to try for each smell, failure and
 goal — read its `references/planner.md` before Step 1, before weighing
 economics**) · `kiln-harness-tuner-experiment-build`
 (what builders do with your items) · `kiln-harness-tuner-experiment-analysis` (how verdicts
-you read were written) · `experiment-costing` (cost formulas — load before
+you read were written) · `kiln-harness-tuner-experiment-costing` (cost formulas — load before
 Step 2).

@@ -977,7 +977,8 @@ class FakeKiln:
             ]
         match = _MEMORY_PATH.match(url_path)
         if match and method.upper() == "DELETE":
-            # Hard delete (memory skill: `DELETE .../memories/{id}`).
+            # Hard delete (`kiln-harness-tuner-memory` skill:
+            # `DELETE .../memories/{id}`).
             memory_id = match["mid"]
             queue = self.memory_delete_behaviors.get(memory_id)
             if queue and queue.pop(0) == "http500":

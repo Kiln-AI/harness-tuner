@@ -50,6 +50,20 @@ TEMPLATE_SKILLS = {
     "baseline_review": "kiln-harness-tuner-baseline-review",
 }
 
+# The general Kiln skills the package ships beside the loop's own skills.
+# They are written for any Kiln session, not for the loop. They have the
+# `kiln-harness-tuner-` prefix too: a user skill with the same name then
+# cannot take their place in an agent CLI that keeps one skill per name.
+MEMORY_SKILL = "kiln-harness-tuner-memory"
+GENERAL_SKILLS = frozenset(
+    {
+        MEMORY_SKILL,
+        "kiln-harness-tuner-kiln-api",
+        "kiln-harness-tuner-task-setup",
+        "kiln-harness-tuner-experiment-costing",
+    }
+)
+
 
 # The stamp code writes onto every passed-over candidate's experiment
 # record; both doctrine skills teach planners to detect it.
@@ -150,6 +164,16 @@ def test_skill_frontmatter_parses_as_yaml(skill_md: Path):
     description = data.get("description")
     assert isinstance(description, str) and description.strip()
     assert len(description.strip()) <= SKILL_DESCRIPTION_MAX_CHARS
+
+
+def test_every_installed_skill_has_the_tuner_prefix():
+    # OpenCode keeps one skill per name, and allows or denies a skill by name
+    # only. A user skill with the name of a run skill can then take the run
+    # skill's place. The prefix keeps the run's names apart from the user's.
+    names = [p.parent.name for p in SKILLS_DIR.glob("*/SKILL.md")]
+    assert len(names) >= len(GENERAL_SKILLS) + len(TEMPLATE_SKILLS)
+    assert [n for n in names if not n.startswith("kiln-harness-tuner-")] == []
+    assert GENERAL_SKILLS <= set(names)
 
 
 def test_merging_reference_exists():
@@ -351,10 +375,11 @@ def test_the_val_rejection_readers_quote_every_reason_code_writes(doc):
 
 
 def test_rejection_stamp_is_in_the_memory_vocabulary():
-    # `memory` is the single source of truth for the lifecycle vocabulary a
-    # planner reads overviews against; an unlisted suffix reads as noise, and
-    # its merge-eligible definition is the one planners inherit.
-    normalized = _normalized_skill("memory")
+    # `kiln-harness-tuner-memory` is the single source of truth for the
+    # lifecycle vocabulary a planner reads overviews against; an unlisted
+    # suffix reads as noise, and its merge-eligible definition is the one
+    # planners inherit.
+    normalized = _normalized_skill(MEMORY_SKILL)
     assert f"`{REJECTION_STAMP} <date>` appended when a val gate compared" in normalized
     assert "never removed" in normalized
     assert "stays eligible as a merge ingredient" in normalized
@@ -490,16 +515,17 @@ def test_analysis_skill_defines_bundle_cost_as_the_one_spend_figure():
 
 
 def test_memory_skill_names_the_same_spend_slot_as_the_analysis_skill():
-    # `memory` is the conventions source every Kiln Harness Tuner agent loads, and its
-    # experiment-record row listed a bare `spend` field — two names for the
-    # one slot item 3 exists to unify, which is the same defect in miniature.
-    normalized = _normalized_skill("memory")
+    # `kiln-harness-tuner-memory` is the conventions source every Kiln Harness
+    # Tuner agent loads, and its experiment-record row listed a bare `spend`
+    # field — two names for the one slot item 3 exists to unify, which is the
+    # same defect in miniature.
+    normalized = _normalized_skill(MEMORY_SKILL)
     assert "inside the Kiln Harness Tuner loop that slot is `bundle cost`" in normalized
     assert 'that label, never a bare "spend"' in normalized
     assert "defined in `kiln-harness-tuner-experiment-analysis`" in normalized
-    # `memory` is project-wide and its `experiment` type explicitly covers
-    # hand-run n=3 checks: renaming the slot loop-only would leave every
-    # non-loop session with no name for what an experiment cost.
+    # `kiln-harness-tuner-memory` is project-wide and its `experiment` type
+    # explicitly covers hand-run n=3 checks: renaming the slot loop-only would
+    # leave every non-loop session with no name for what an experiment cost.
     assert "`spend` everywhere else (a hand-run n=3 check has no bundle)" in normalized
 
 
@@ -512,7 +538,7 @@ def test_rejection_stamp_text_matches_the_code_that_writes_it():
     for skill in (
         "kiln-harness-tuner-promote",
         "kiln-harness-tuner-batch-selection",
-        "memory",
+        MEMORY_SKILL,
         "kiln-harness-tuner-report",
     ):
         assert REJECTION_STAMP in _normalized_skill(skill)
@@ -650,13 +676,24 @@ def test_promote_skill_pins_the_sign_convention_on_the_new_absolutes():
 # current and future file without freezing prose.
 
 
-def _kiln_harness_tuner_doc_paths() -> list[Path]:
-    """Every markdown file a Kiln Harness Tuner agent can load: the
-    `kiln-harness-tuner-*` skills and their `references/`, plus `memory`, which each
-    role is told to load for conventions."""
+def _loop_skill_doc_paths() -> list[Path]:
+    """Every markdown file of the loop's own skills and their `references/`:
+    the installed skills that are not in `GENERAL_SKILLS`. A new skill is a
+    loop skill, and so held to the loop's checks, until it is listed there."""
     return [
-        *sorted(SKILLS_DIR.glob("kiln-harness-tuner-*/**/*.md")),
-        SKILLS_DIR / "memory" / "SKILL.md",
+        path
+        for path in sorted(SKILLS_DIR.glob("*/**/*.md"))
+        if path.relative_to(SKILLS_DIR).parts[0] not in GENERAL_SKILLS
+    ]
+
+
+def _kiln_harness_tuner_doc_paths() -> list[Path]:
+    """Every markdown file a Kiln Harness Tuner agent can load: the loop's
+    own skills and their `references/`, plus `kiln-harness-tuner-memory`,
+    which each role is told to load for conventions."""
+    return [
+        *_loop_skill_doc_paths(),
+        SKILLS_DIR / MEMORY_SKILL / "SKILL.md",
     ]
 
 
@@ -833,7 +870,7 @@ _MONOPOLY_CLAIM = "memory allowed to carry val-split metrics"
 def _memory_skill_tag_row(tag: str) -> str:
     rows = [
         line
-        for line in (SKILLS_DIR / "memory" / "SKILL.md").read_text().splitlines()
+        for line in (SKILLS_DIR / MEMORY_SKILL / "SKILL.md").read_text().splitlines()
         if line.startswith(f"| `{tag}` |")
     ]
     assert len(rows) == 1, f"expected exactly one `{tag}` row, got {len(rows)}"
@@ -996,20 +1033,19 @@ def test_no_kiln_harness_tuner_doc_carries_a_kiln_host():
 
 
 def _skills_named_by_kiln_harness_tuner_docs() -> list[str]:
-    """Non-Kiln Harness Tuner skills a Kiln Harness Tuner doc tells its agent to load,
-    by backticked name — today `experiment-costing`, `kiln-api` and `kiln-task-setup`.
-    Derived, not listed: a future Kiln Harness Tuner skill pointing at a new skill
-    pulls it into the no-host check without anyone remembering to widen a constant."""
+    """The general skills a Kiln Harness Tuner doc tells its agent to load, by
+    backticked name — today `kiln-harness-tuner-experiment-costing`,
+    `kiln-harness-tuner-kiln-api` and `kiln-harness-tuner-task-setup`.
+    `kiln-harness-tuner-memory` is left out: it is checked as a Kiln Harness
+    Tuner doc. Derived from the docs: a loop skill that starts to name another
+    general skill pulls it into the no-host check."""
     all_skills = {p.name for p in SKILLS_DIR.iterdir() if p.is_dir()}
+    routed_to = (GENERAL_SKILLS - {MEMORY_SKILL}) & all_skills
     named = set()
     for path in _kiln_harness_tuner_doc_paths():
         for span in _code_spans(path.read_text()):
             name = span.strip().strip("*")
-            if (
-                name in all_skills
-                and not name.startswith("kiln-harness-tuner-")
-                and name != "memory"
-            ):
+            if name in routed_to:
                 named.add(name)
     return sorted(named)
 
@@ -1090,10 +1126,10 @@ def test_every_skill_name_an_installed_doc_backticks_resolves():
 
 def test_no_skill_a_kiln_harness_tuner_doc_loads_carries_a_kiln_host():
     # `kiln-harness-tuner-experiment-build` tells builders to load
-    # `kiln-task-setup`, whose description — which sits in EVERY session's skill
-    # listing, loaded or not — must not carry `:8757`. Scoping the check to
-    # `kiln-harness-tuner-*` would leave a host reaching every agent through a
-    # skill a Kiln Harness Tuner skill names.
+    # `kiln-harness-tuner-task-setup`, whose description — which sits in EVERY
+    # session's skill listing, loaded or not — must not carry `:8757`. Scoping
+    # the check to the loop's own skills would leave a host reaching every
+    # agent through a skill a Kiln Harness Tuner skill names.
     #
     # Only the SKILL.md, deliberately: it is the entry point and the half that
     # is always in context. The carve-out for dated
@@ -1214,10 +1250,10 @@ def test_build_skill_names_the_skill_bundle_installer_lane():
     assert "`install_skill_bundle`" in normalized
     assert "wire the returned `tool_id`" in normalized
     assert "writes into the project tree are denied" in normalized
-    # kiln-task-setup is loaded by the same builders for the skill procedure;
-    # its disk-workaround sentence must keep redirecting Kiln Harness Tuner
+    # kiln-harness-tuner-task-setup is loaded by the same builders for the skill
+    # procedure; its disk-workaround sentence must keep redirecting Kiln Harness Tuner
     # sessions, flat skills included.
-    setup = _normalized_skill("kiln-task-setup")
+    setup = _normalized_skill("kiln-harness-tuner-task-setup")
     assert "`install_skill_bundle`" in setup
     assert "Every skill, a flat one too, is a bundle" in setup
 
@@ -1279,10 +1315,10 @@ def test_skill_authoring_reference_exists_and_is_routed():
     assert "Partition `references/` by topic" in doc
 
 
-# ---- other skills' deeplinks into `kiln-api` ----
+# ---- other skills' deeplinks into `kiln-harness-tuner-kiln-api` ----
 #
-# `agent_files/skills/kiln-api/` is generated output (built from a live
-# studio_server's OpenAPI document). Its filenames are
+# `agent_files/skills/kiln-harness-tuner-kiln-api/` is generated output (built
+# from a live studio_server's OpenAPI document). Its filenames are
 # `openapi2skill` slugs, so deeplinks written from memory 404 silently. Generated
 # filenames must be stable across runs, or deeplinks break silently.
 #
@@ -1291,11 +1327,14 @@ def test_skill_authoring_reference_exists_and_is_routed():
 # `**METHOD /path**` lines. A regenerated tree that renames a slug fails the
 # suite rather than rotting a link.
 
-KILN_API_DOCS = SKILLS_DIR / "kiln-api" / "references" / "api_docs"
+KILN_API_DOCS = SKILLS_DIR / "kiln-harness-tuner-kiln-api" / "references" / "api_docs"
 
 # The link shape the skills use, e.g.
-# [`GET /api/jobs/{job_id}/errors`](../kiln-api/…/get_api_jobs_id_errors.md)
-_DEEPLINK = re.compile(r"\[`([A-Z]+) ([^`]+)`\]\(([^)]*kiln-api/[^)]+)\)")
+# [`GET /api/jobs/{job_id}/errors`](
+#     ../kiln-harness-tuner-kiln-api/…/get_api_jobs_id_errors.md)
+_DEEPLINK = re.compile(
+    r"\[`([A-Z]+) ([^`]+)`\]\(([^)]*kiln-harness-tuner-kiln-api/[^)]+)\)"
+)
 
 # The `**GET /api/jobs/{id}/errors**` line every generated reference file
 # carries directly under its `# Title`.
@@ -1361,9 +1400,9 @@ def test_every_api_deeplink_targets_a_file_that_exists():
             # leaves the skills tree, which is all an install copies, and
             # whether that is caught by the existence check alone depends on
             # what happens to sit at the escaped location on the machine
-            # running the test — a developer with the generated `kiln-api`
-            # skill under `~/.claude/skills/` would see an escaping link
-            # resolve and pass.
+            # running the test — a developer with the generated
+            # `kiln-harness-tuner-kiln-api` skill under `~/.claude/skills/`
+            # would see an escaping link resolve and pass.
             assert SKILLS_DIR in target.parents, (
                 f"{_doc_label(doc)} deeplinks `{method} {path}` to {target},"
                 " which is outside the skills tree — the `../` walk has one hop"
@@ -1419,7 +1458,8 @@ def test_every_endpoint_a_kiln_harness_tuner_doc_names_is_deeplinked():
             assert key in linked, (
                 f"{_doc_label(doc)} names `{span}` but never"
                 f" deeplinks it — add"
-                f" `[…](../kiln-api/references/api_docs/{index[key]})`"
+                " `[…](../kiln-harness-tuner-kiln-api/references/api_docs/"
+                f"{index[key]})`"
             )
 
 
@@ -1451,7 +1491,7 @@ def test_the_hole_prohibition_does_not_deeplink_the_results_endpoint():
     assert "get_train_results" in prohibition, (
         "the prohibition stopped naming the operation"
     )
-    assert "kiln-api/" not in prohibition, (
+    assert "kiln-harness-tuner-kiln-api/" not in prohibition, (
         "the never-hand-recover-a-hole paragraph now deeplinks the results"
         " endpoint — hanging a convenient Read off a prohibition invites the"
         " call the sentence forbids; the sanctioned mention below it is the one"
@@ -1463,7 +1503,8 @@ def test_the_hole_prohibition_does_not_deeplink_the_results_endpoint():
 #
 # Banning discovery without the replacement removes agents' only route out of
 # a wrong-path dead end. Agents escalate to shell reflexively, so the rule has
-# to hand over the replacement (`kiln-api`) in the same breath as the ban.
+# to hand over the replacement (`kiln-harness-tuner-kiln-api`) in the same
+# breath as the ban.
 
 KILN_HARNESS_TUNER_SKILLS = sorted(TEMPLATE_SKILLS.values())
 
@@ -1522,13 +1563,13 @@ def test_the_describe_eval_fallbacks_are_reconciled_with_the_rule():
 
 def test_no_loop_doc_or_prompt_tells_an_agent_to_call_the_generic_kiln_tool():
     """No loop session has `call_kiln_api`; a loop doc that still
-    tells an agent to call it, or links a `kiln-api` route reference, sends
-    it after a tool it does not have. The one allowed mention is the
+    tells an agent to call it, or links a `kiln-harness-tuner-kiln-api` route
+    reference, sends it after a tool it does not have. The one allowed mention is the
     code-tool skill's warning never to allowlist it inside a subject tool."""
     allowed = "kiln-harness-tuner-code-tool-authoring"
     texts = {
         path.relative_to(SKILLS_DIR).as_posix(): path.read_text()
-        for path in SKILLS_DIR.glob("kiln-harness-tuner-*/**/*.md")
+        for path in _loop_skill_doc_paths()
         if allowed not in path.as_posix()
         and "kiln-harness-tuner-gateway" not in path.as_posix()
     } | {
@@ -1537,7 +1578,7 @@ def test_no_loop_doc_or_prompt_tells_an_agent_to_call_the_generic_kiln_tool():
     }
     for name, text in texts.items():
         assert "call_kiln_api" not in text, name
-        assert "kiln-api/references" not in text, name
+        assert "kiln-harness-tuner-kiln-api/references" not in text, name
 
 
 def test_every_gateway_operation_is_documented_in_the_gateway_skill():
@@ -1558,8 +1599,8 @@ def test_every_kiln_harness_tuner_skill_points_at_the_gateway_skill():
 
 def test_the_gateway_rule_does_not_leak_out_of_the_kiln_harness_tuner_lane():
     # The rule is about loop sessions; interactive sessions keep the generic
-    # Kiln API tool and the `kiln-api` reference, and no other skill should
-    # tell them otherwise.
+    # Kiln API tool and the `kiln-harness-tuner-kiln-api` reference, and no
+    # other skill should tell them otherwise.
     for skill_dir in sorted(p for p in SKILLS_DIR.iterdir() if p.is_dir()):
         if (
             skill_dir.name in KILN_HARNESS_TUNER_SKILLS

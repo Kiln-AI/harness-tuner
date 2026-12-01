@@ -408,13 +408,15 @@ class TestTheUserSkills:
 
     def test_each_user_skill_is_turned_off_by_path(self, tmp_path, agent_cli_homes):
         home = agent_cli_homes
-        agents_skill = skill(home / ".agents" / "skills" / "memory")
+        agents_skill = skill(home / ".agents" / "skills" / "kiln-harness-tuner-memory")
         codex_skill = skill(home / ".codex" / "skills" / "spec")
         nested = skill(home / ".codex" / "skills" / "group" / "nested")
         # Codex's bundled skills, in a hidden folder, stay.
         bundled = skill(home / ".codex" / "skills" / ".system" / "imagegen")
         # The run's own skill of the same name as a user skill stays.
-        own = skill(agents_dir(tmp_path) / ".agents" / "skills" / "memory")
+        own = skill(
+            agents_dir(tmp_path) / ".agents" / "skills" / "kiln-harness-tuner-memory"
+        )
         dispatcher, _ = make(tmp_path, [])
         paths = disabled_paths(dispatcher._argv("batch_plan", label="b"))
         assert sorted(paths) == sorted(
@@ -441,10 +443,12 @@ class TestTheUserSkills:
         self, tmp_path, agent_cli_homes
     ):
         own = agents_dir(tmp_path) / ".agents" / "skills"
-        skill(own / "memory")
+        skill(own / "kiln-harness-tuner-memory")
         user_skills = agent_cli_homes / ".agents" / "skills"
         user_skills.mkdir(parents=True)
-        (user_skills / "memory").symlink_to(own / "memory", target_is_directory=True)
+        (user_skills / "kiln-harness-tuner-memory").symlink_to(
+            own / "kiln-harness-tuner-memory", target_is_directory=True
+        )
         assert disabled_user_skills(own) == []
         # The whole skills folder linked in: still none.
         (agent_cli_homes / ".codex").mkdir()

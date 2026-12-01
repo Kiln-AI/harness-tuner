@@ -81,7 +81,7 @@ Rules of the object:
 
 ## See also
 
-- The `kiln-task-setup` skill: the run-config payload and the tool id
+- The `kiln-harness-tuner-task-setup` skill: the run-config payload and the tool id
   forms.
 - The `kiln-harness-tuner-experiment-build` skill: the build discipline,
   and the rebuild after a dangling reference.

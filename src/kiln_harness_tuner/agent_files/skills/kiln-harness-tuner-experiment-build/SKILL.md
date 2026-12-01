@@ -14,7 +14,7 @@ unless `item.work.parent_rc_id` overrides it (rare escape hatch). You return
 `RcBuildResult` (`{rc_id, build_notes, change}`) per the injected schema.
 
 For the build *procedure* and its known platform bugs (run configs, prompts,
-skills, tool ids) load **`kiln-task-setup`**; for code tools,
+skills, tool ids) load **`kiln-harness-tuner-task-setup`**; for code tools,
 **`kiln-harness-tuner-code-tool-authoring`** (subject-task wrappers + allowlist
 hygiene). **`MergeWork` item → read
 [references/merging.md](references/merging.md) before building. Skill-lever
@@ -400,7 +400,7 @@ mention.
 - Discovery writes only (`lesson`/`dead_end` learned while building, e.g.
   an API quirk) — the experiment memory is already open; code owns it.
 - **Read the existing `lesson` records before you write one.** List
-  project-scope `lesson` (and `dead_end`, task scope) first — the `memory`
+  project-scope `lesson` (and `dead_end`, task scope) first — the `kiln-harness-tuner-memory`
   skill's "check before writing: list the relevant tag first" rule. Without
   it, each build session rediscovers the same quirk and writes the same
   lesson again. If a record already covers what you learned, `PATCH` it (add
@@ -415,12 +415,12 @@ mention.
 `references/skill-authoring.md` (skill-lever bundles — load for skill
 levers) ·
 `kiln-harness-tuner-gateway` (every Kiln operation your role has) ·
-`kiln-task-setup` (the run-config/prompt/skill build procedure + known bugs) ·
+`kiln-harness-tuner-task-setup` (the run-config/prompt/skill build procedure + known bugs) ·
 `kiln-harness-tuner-code-tool-authoring` (new_tool lever) ·
 the knowledge lever `levers/sub_agent.md` (sub_agent lever) ·
 `kiln-harness-tuner-knowledge`, `references/levers/input_transform.md`
 (input_transform lever) ·
 `kiln-harness-tuner-knowledge` (its `references/builder.md` lists each
 technique and each lever: how to build the technique on your item, and how
-to check that it took effect) · `memory` (discovery-write conventions) ·
+to check that it took effect) · `kiln-harness-tuner-memory` (discovery-write conventions) ·
 `kiln-harness-tuner-experiment-analysis` (who reads your build after measurement).

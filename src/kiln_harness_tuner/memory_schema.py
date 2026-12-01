@@ -25,7 +25,8 @@ field that cannot be read is `None`, a line that is not `key: value` is
 skipped, and an experiment's post-verdict body is kept whole as `content`
 because the analyzer writes it and code reads only the few lines listed on
 `ExperimentView`. Rendering, by contrast, is the frozen contract the tests
-string-assert (docs/architecture.md section 8; the memory skill's conventions).
+string-assert (docs/architecture.md section 8; the `kiln-harness-tuner-memory`
+skill's conventions).
 
 Layout of a record, by kind:
 
@@ -95,8 +96,8 @@ from typing import Any
 
 # ---- caps and the two text helpers every render shares ----
 
-# The server's caps (memory skill): overview 280, content 4000. The server
-# answers 422 (`string_too_long`) on an over-cap POST/PATCH.
+# The server's caps (`kiln-harness-tuner-memory` skill): overview 280, content
+# 4000. The server answers 422 (`string_too_long`) on an over-cap POST/PATCH.
 OVERVIEW_MAX_CHARS = 280
 CONTENT_MAX_CHARS = 4000
 
@@ -192,7 +193,7 @@ DROPPED_IDEA_TAG = "dropped_idea"
 
 
 class RecordKind(StrEnum):
-    """What a record IS, read from its tags. The memory skill's tag
+    """What a record IS, read from its tags. The `kiln-harness-tuner-memory` skill's tag
     vocabulary; `OTHER` is anything tagged outside it."""
 
     ISSUE = "issue"
@@ -418,7 +419,8 @@ def render_kv(pairs: Iterable[tuple[str, str]]) -> str:
 
 class IssueState(StrEnum):
     """Issue lifecycle, carried as an overview prefix — never a tag (the
-    memory skill's convention). `OPEN` is the absence of a prefix."""
+    `kiln-harness-tuner-memory` skill's convention). `OPEN` is the absence of a
+    prefix."""
 
     OPEN = "open"
     FIXED = "fixed"
@@ -1595,7 +1597,7 @@ class ExperimentView:
 # ---- open unknowns: `OPEN: ` constraints ----
 
 # Open unknowns are `constraint` memories with an `OPEN: ` overview prefix
-# (memory skill). Answered = a human strips the prefix in place.
+# (`kiln-harness-tuner-memory` skill). Answered = a human strips the prefix in place.
 OPEN_UNKNOWN_PREFIX = "OPEN: "
 # Canonical-question bound: the stored `question:` line is the dedup key, so
 # it must survive the content clamp's head region WHOLE (whole lines within

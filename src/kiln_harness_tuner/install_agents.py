@@ -25,7 +25,8 @@ it also adds the `kiln_api_mcp` server (the `call_kiln_api` tool) from
 `.claude/settings.json`, both merged into what is there. It writes no
 instructions file: the loop agents' instructions describe the loop, and are
 no use in another project. Loop sessions never read either MCP file: each
-gets its own MCP config per run.
+gets its own MCP config per run. It deletes no skill under an old name
+(`FORMER_SKILL_NAMES`): it names each one, so that the user can remove it.
 """
 
 from __future__ import annotations
@@ -55,6 +56,16 @@ SOURCE_INSTRUCTIONS = "AGENTS.md"
 # from the package and be swapped out under a live run. Every walk over
 # agent files leaves them out.
 NOT_AGENT_FILES = frozenset({"__pycache__", ".DS_Store"})
+# The former names of four skills, before they got the `kiln-harness-tuner-`
+# prefix: former name → name now. `--dest` leaves a skill folder of a former
+# name in place, because it can be the user's own skill of that name, and
+# names it so that the user can remove a copy that an earlier install wrote.
+FORMER_SKILL_NAMES = {
+    "experiment-costing": "kiln-harness-tuner-experiment-costing",
+    "kiln-api": "kiln-harness-tuner-kiln-api",
+    "kiln-task-setup": "kiln-harness-tuner-task-setup",
+    "memory": "kiln-harness-tuner-memory",
+}
 # What a rename onto a folder gives when another run has just placed it.
 _TAKEN = frozenset({errno.ENOTEMPTY, errno.EEXIST})
 
@@ -293,6 +304,28 @@ def install_into(agent_cli: str, dest: Path) -> list[Path]:
     return written
 
 
+def former_skill_copies(agent_cli: str, dest: Path) -> list[Path]:
+    """The skill folders under `dest`, in the layout of `agent_cli`, that have
+    the former name of one of the package's skills. They are not changed."""
+    skills = dest / AGENT_CLIS[agent_cli].skills
+    return [
+        skills / name
+        for name in sorted(FORMER_SKILL_NAMES)
+        if (skills / name / "SKILL.md").is_file()
+    ]
+
+
+def former_skills_line(copies: list[Path]) -> str:
+    """The note that names the skill folders of former names."""
+    listed = ", ".join(str(path) for path in copies)
+    return (
+        "note: these skill folders have the old name of a skill that this"
+        f" command now installs with the prefix kiln-harness-tuner-: {listed}."
+        " This command does not change them. If an earlier install wrote"
+        " them, remove them."
+    )
+
+
 def agent_cli_name(text: str) -> str:
     """An `--agent-cli` value as the name of the agent CLI it installs for.
 
@@ -340,6 +373,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     agent_clis = list(AGENT_CLIS) if args.agent_cli == "all" else [args.agent_cli]
     dest = args.dest.expanduser().resolve()
+    former: list[Path] = []
     try:
         for agent_cli in agent_clis:
             install_into(agent_cli, dest)
@@ -347,6 +381,10 @@ def main(argv: list[str] | None = None) -> int:
             if agent_cli == "claude":
                 line += f", kiln_api_mcp in {dest / '.mcp.json'}"
             print(line)
+            # codex and opencode share one skills folder: name a copy once.
+            former += [
+                p for p in former_skill_copies(agent_cli, dest) if p not in former
+            ]
     except InstallError as exc:
         print(f"harness-tuner-install-agents: {exc}", file=sys.stderr)
         return 1
@@ -358,6 +396,8 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
+    if former:
+        print(former_skills_line(former))
     return 0
 
 

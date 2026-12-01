@@ -35,13 +35,14 @@ The caps are `AGENT_TIMEOUTS_SECS` in
 entry, `preflight`, is the lane check rather than an agent role.
 
 The other seven skills belong to no single agent section above.
-`kiln-harness-tuner-gateway` (the gateway operations) and `memory` (the record
-conventions) are cross-referenced by several roles; loop agents do not load
-the `kiln-api` REST reference. `experiment-costing` is the **planner's**:
-it weighs what a wave will cost before committing to it, and no other role
-decides to spend. `kiln-task-setup` (run-config and prompt composition) and
-`kiln-harness-tuner-code-tool-authoring` are the **builder's**, loaded when the item's
-lever calls for them.
+`kiln-harness-tuner-gateway` (the gateway operations) and
+`kiln-harness-tuner-memory` (the record conventions) are cross-referenced by
+several roles; loop agents do not load the `kiln-harness-tuner-kiln-api` REST
+reference. `kiln-harness-tuner-experiment-costing` is the **planner's**: it
+weighs what a wave will cost before committing to it, and no other role
+decides to spend. `kiln-harness-tuner-task-setup` (run-config and prompt
+composition) and `kiln-harness-tuner-code-tool-authoring` are the
+**builder's**, loaded when the item's lever calls for them.
 
 `kiln-harness-tuner-knowledge` is the **knowledge system**: what to try when
 the loop tunes a harness, as general knowledge that comes from no run's

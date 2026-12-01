@@ -508,7 +508,7 @@ for real.
 
 **The Kiln API reference can go stale silently.** Loop agents do not use
 it: they reach Kiln through the gateway's typed operations, and the contract
-pre-flight checks the response shapes the loop reads. The `kiln-api` skill
+pre-flight checks the response shapes the loop reads. The `kiln-harness-tuner-kiln-api` skill
 serves interactive sessions. It records the spec version and hash it was
 generated from, which tells you *afterwards* which document it was cut from.
 Nothing notices when the server moves past it.
@@ -553,7 +553,7 @@ Nothing notices when the server moves past it.
 
 This repository quotes no measured cost figure. [costs.md](costs.md) is the
 method for estimating a run before starting it.
-[`experiment-costing`](../src/kiln_harness_tuner/agent_files/skills/experiment-costing/SKILL.md) is the
+[`kiln-harness-tuner-experiment-costing`](../src/kiln_harness_tuner/agent_files/skills/kiln-harness-tuner-experiment-costing/SKILL.md) is the
 skill behind it. It covers the six spend lanes and the formulas, and its first rule is the one that
 matters most here — never scale a cost across models by a list-price ratio.
 

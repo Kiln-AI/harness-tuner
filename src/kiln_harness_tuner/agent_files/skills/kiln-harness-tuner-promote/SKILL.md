@@ -27,7 +27,7 @@ chain in content; and
 That listing returns overviews only and this record's overview is generic by
 design, so hydrate its id with `memory_get(ids=[…])` to reach the
 numbers. The gate's current tables are also in your input, and
-`get_val_summary` returns them. Load the **`memory`** skill for API conventions.
+`get_val_summary` returns them. Load the **`kiln-harness-tuner-memory`** skill for API conventions.
 
 **Kiln is reached through your gateway operations only.** Your session's
 Kiln tools are the typed operations named
@@ -291,7 +291,7 @@ merge minus the culprit" is a future wave's fresh experiment, noted in
 
 ## Related
 
-`memory` (the `baseline` + `val` record rows, and issue tag conventions) ·
+`kiln-harness-tuner-memory` (the `baseline` + `val` record rows, and issue tag conventions) ·
 `kiln-harness-tuner-gateway` (every Kiln operation your role has) ·
 `kiln-harness-tuner-batch-selection`
 (how pooled wins re-enter planning) · `kiln-harness-tuner-experiment-analysis` (the
