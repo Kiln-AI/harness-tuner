@@ -41,6 +41,7 @@ from kiln_harness_tuner.analysis import (
     success_by_speed_rule,
 )
 from kiln_harness_tuner.failure_notes import append_notes
+from kiln_harness_tuner.gateway.trainset import TrainSet
 from kiln_harness_tuner.generality import GeneralityCheck, check_generality
 from kiln_harness_tuner.growth import GrowthCheck, check_growth
 from kiln_harness_tuner.judge_copy import JudgeCopyCheck, check_judge_copies
@@ -393,6 +394,97 @@ def drop_eval_building_items(ctx: Ctx, items: list, wave: int) -> list:
 
 def _ids(ids: Collection[str]) -> str:
     return ", ".join(sorted(ids))
+
+
+def _train_ids(ctx: Ctx) -> frozenset[str] | None:
+    """The run's train item ids (`train_set.json`), or None when the run
+    has no train set file."""
+    path = ctx.train_set_path
+    if path is None or not path.is_file():
+        return None
+    return TrainSet.load(path).ids
+
+
+def _resolve_id(item_id: str, train_ids: frozenset[str]) -> tuple[str | None, str]:
+    """One planned item id against the train ids: the full id, and why.
+
+    A train id stays. An id that is the end of exactly one train id becomes
+    that id: a planner can shorten the ids of a task whose ids share a long
+    prefix. Any other id gives None."""
+    if item_id in train_ids:
+        return item_id, "train"
+    ends = sorted(t for t in train_ids if item_id and t.endswith(item_id))
+    if len(ends) == 1:
+        return ends[0], "resolved"
+    if ends:
+        return None, f"it is the end of {len(ends)} train ids"
+    return None, "it is not a train item id"
+
+
+def resolve_item_ids(ctx: Ctx, items: list, wave: int) -> list:
+    """Check the item ids that a fix arm names against the run's train set.
+
+    The planner writes ids in `target_items` and `at_risk_items`. Code uses
+    them as given: the targets lead the measurement queue and drive the
+    `targets` stop rule, the defect guard matches them, and the prediction
+    grade looks them up. An id that is not a train id matches nothing, and
+    nothing says so. So, for each fix arm:
+
+    - an id that is a train id stays;
+    - an id that is the end of exactly one train id becomes that full id
+      (one `item_ids` event, no line);
+    - any other id is dropped, with one `item_ids` event and a warning line
+      that names the item, the id and the reason.
+
+    The plan is never refused for this. Runs before the defect guard, so a
+    shortened id cannot pass the guard. With no train set file, the items
+    are returned as they are."""
+    train_ids = _train_ids(ctx)
+    if train_ids is None:
+        return list(items)
+    out = []
+    for item in items:
+        if not (isinstance(item, ExperimentItem) and isinstance(item.work, FixWork)):
+            out.append(item)
+            continue
+        work = item.work
+        update: dict[str, list[str]] = {}
+        for field_name in ("target_items", "at_risk_items"):
+            ids: list[str] = getattr(work, field_name)
+            kept: list[str] = []
+            for item_id in ids:
+                full, why = _resolve_id(item_id, train_ids)
+                if full is not None and why == "resolved":
+                    ctx.log.event(
+                        "item_ids",
+                        wave=wave,
+                        item_id=item.id,
+                        field=field_name,
+                        action="resolved",
+                        planned_id=item_id,
+                        resolved_id=full,
+                    )
+                if full is None:
+                    line = f"{item.id}: dropped {item_id!r} from {field_name}: {why}"
+                    ctx.log.event(
+                        "item_ids",
+                        wave=wave,
+                        item_id=item.id,
+                        field=field_name,
+                        action="dropped",
+                        planned_id=item_id,
+                        reason=why,
+                        line=line,
+                    )
+                    logger.warning("%s", line)
+                elif full not in kept:
+                    kept.append(full)
+            if kept != ids:
+                update[field_name] = kept
+        if update:
+            item = item.model_copy(update={"work": work.model_copy(update=update)})
+        out.append(item)
+    return out
 
 
 def apply_defect_guard(

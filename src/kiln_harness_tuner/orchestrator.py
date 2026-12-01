@@ -85,6 +85,7 @@ from kiln_harness_tuner.items import (
     call_with_retries,
     drop_eval_building_items,
     execute_plan_item,
+    resolve_item_ids,
     store_failure_notes,
 )
 from kiln_harness_tuner.job_drives import run_config_tool_ids
@@ -1243,6 +1244,8 @@ async def _dispatch_plan(
         # Every plan the loop runs comes from here, so the wave that follows
         # (and its `wave_start` line) carries only the items that will run.
         kept = drop_eval_building_items(ctx, result.data.items, wave)
+        # Before the defect guard: a shortened id must not pass it.
+        kept = resolve_item_ids(ctx, kept, wave)
         if any(isinstance(i, ExperimentItem) for i in kept):
             # Read again: this planner can have recorded a defect itself.
             kept = apply_defect_guard(ctx, kept, wave, await _external_defects(ctx))
