@@ -633,6 +633,8 @@ What else differs:
   `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS`. Fix: rename or move the user skill.
   Each run skill has the prefix `kiln-harness-tuner-`, so a user skill has
   such a name only when it is a copy of one. The check stays for that case.
+  Its message says so: such a copy is probably one that
+  `harness-tuner-install-agents --dest` wrote, and you can remove it.
   OpenCode takes its project folder from the `PWD` variable, not
   from the working directory of its process. So every session gets its
   workspace twice: as `--dir <workspace>`, as Codex gets `-C`, and as

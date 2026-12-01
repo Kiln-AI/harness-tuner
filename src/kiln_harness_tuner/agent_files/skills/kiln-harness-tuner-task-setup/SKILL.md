@@ -57,4 +57,4 @@ How to build a Kiln task over the API: task → prompt → run config → tools 
 
 ## Related
 
-`kiln-harness-tuner-kiln-api` (every endpoint above, documented) · `kiln-harness-tuner-experiment-build` (the build discipline that loads this skill).
+`kiln-harness-tuner-api` (every endpoint above, documented) · `kiln-harness-tuner-experiment-build` (the build discipline that loads this skill).

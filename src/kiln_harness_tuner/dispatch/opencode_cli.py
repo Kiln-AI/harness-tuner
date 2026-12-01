@@ -252,6 +252,9 @@ def skill_clash_problem(clashes: list[tuple[str, Path]]) -> str | None:
         "OpenCode would find a skill of yours with the name of one of the"
         " run's skills, and it keeps only one skill per name, not always the"
         f" run's:\n{lines}\n"
+        "A skill listed above is probably a copy that"
+        " `harness-tuner-install-agents --dest` wrote. You can remove that"
+        " copy.\n"
         "fix: rename or move each skill listed above, then start the run"
         " again."
     )

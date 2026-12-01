@@ -37,7 +37,7 @@ entry, `preflight`, is the lane check rather than an agent role.
 The other seven skills belong to no single agent section above.
 `kiln-harness-tuner-gateway` (the gateway operations) and
 `kiln-harness-tuner-memory` (the record conventions) are cross-referenced by
-several roles; loop agents do not load the `kiln-harness-tuner-kiln-api` REST
+several roles; loop agents do not load the `kiln-harness-tuner-api` REST
 reference. `kiln-harness-tuner-experiment-costing` is the **planner's**: it
 weighs what a wave will cost before committing to it, and no other role
 decides to spend. `kiln-harness-tuner-task-setup` (run-config and prompt

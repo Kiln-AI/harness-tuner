@@ -74,7 +74,7 @@ INSTRUCTIONS = "kiln_harness_tuner/agent_files/AGENTS.md"
 TUI_STYLESHEET = "kiln_harness_tuner/tui/tuner.tcss"
 WHEEL_FILES = (
     INSTRUCTIONS,
-    "kiln_harness_tuner/agent_files/skills/kiln-harness-tuner-kiln-api/SKILL.md",
+    "kiln_harness_tuner/agent_files/skills/kiln-harness-tuner-api/SKILL.md",
     "kiln_harness_tuner/agent_files/claude/.mcp.json",
     TUI_STYLESHEET,
 )
@@ -326,9 +326,9 @@ def check_commands(
         cwd=cwd,
     )
     if not (
-        dest / ".claude" / "skills" / "kiln-harness-tuner-kiln-api" / "SKILL.md"
+        dest / ".claude" / "skills" / "kiln-harness-tuner-api" / "SKILL.md"
     ).is_file():
-        fail(check, f"no .claude/skills/kiln-harness-tuner-kiln-api/SKILL.md in {dest}")
+        fail(check, f"no .claude/skills/kiln-harness-tuner-api/SKILL.md in {dest}")
     servers = read_json(check, dest / ".mcp.json").get("mcpServers", {})
     if "kiln_api_mcp" not in servers:
         fail(check, f"{dest / '.mcp.json'} has no kiln_api_mcp server")
@@ -465,11 +465,11 @@ def dry_preflight(
 
     agents_dir = dry.state / "agents" / "claude" / version
     if not (
-        agents_dir / ".claude" / "skills" / "kiln-harness-tuner-kiln-api" / "SKILL.md"
+        agents_dir / ".claude" / "skills" / "kiln-harness-tuner-api" / "SKILL.md"
     ).is_file():
         fail(
             check("agents folder"),
-            f"no .claude/skills/kiln-harness-tuner-kiln-api in {agents_dir}",
+            f"no .claude/skills/kiln-harness-tuner-api in {agents_dir}",
         )
     claude_md = agents_dir / "CLAUDE.md"
     if not claude_md.is_file() or claude_md.read_bytes() != instructions:

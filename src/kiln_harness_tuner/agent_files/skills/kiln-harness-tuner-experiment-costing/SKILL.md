@@ -261,4 +261,4 @@ cap on the same rc goes on from them.
 ## Related
 
 `kiln-harness-tuner-batch-selection` (the planner that prices a wave with this) ·
-`kiln-harness-tuner-kiln-api` (the endpoints behind every measurement above).
+`kiln-harness-tuner-api` (the endpoints behind every measurement above).

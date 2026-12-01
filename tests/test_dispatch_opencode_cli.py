@@ -36,6 +36,7 @@ from kiln_harness_tuner.dispatch.opencode_cli import (
     user_skill_clashes,
 )
 from kiln_harness_tuner.gateway.ops import GATEWAY_SERVER
+from kiln_harness_tuner.install_agents import FORMER_SKILL_NAMES, install_for_run
 from kiln_harness_tuner.paths import StatePaths
 from kiln_harness_tuner.provider_errors import ProviderQuotaError
 from kiln_harness_tuner.schemas import TargetBlock
@@ -238,8 +239,8 @@ class TestThePermissions:
                 "---\nname: kiln-harness-tuner-memory\ndescription: d\n---\nbody\n",
             ),
             (
-                "kiln-harness-tuner-kiln-api",
-                "---\nname: 'kiln-harness-tuner-kiln-api'\ndescription: d\n---\n",
+                "kiln-harness-tuner-api",
+                "---\nname: 'kiln-harness-tuner-api'\ndescription: d\n---\n",
             ),
             ("no-front-matter", "just text\n"),
         ):
@@ -255,7 +256,7 @@ class TestThePermissions:
         permission = config_of(dispatcher._argv("batch_plan", label="b"))["permission"]
         assert permission["skill"] == {
             "*": "deny",
-            "kiln-harness-tuner-kiln-api": "allow",
+            "kiln-harness-tuner-api": "allow",
             "kiln-harness-tuner-memory": "allow",
             "no-front-matter": "allow",
         }
@@ -429,7 +430,7 @@ class TestUserSkillClashes:
     def run_skills(self, tmp_path) -> Path:
         skills = agents_dir(tmp_path) / ".agents" / "skills"
         write_skill(skills / "kiln-harness-tuner-memory")
-        write_skill(skills / "kiln-harness-tuner-kiln-api")
+        write_skill(skills / "kiln-harness-tuner-api")
         return skills
 
     @pytest.mark.parametrize(
@@ -455,10 +456,10 @@ class TestUserSkillClashes:
     def test_the_name_is_the_front_matter_name(self, tmp_path, agent_cli_homes):
         skills = self.run_skills(tmp_path)
         user = write_skill(
-            agent_cli_homes / ".agents/skills/other", name="kiln-harness-tuner-kiln-api"
+            agent_cli_homes / ".agents/skills/other", name="kiln-harness-tuner-api"
         )
         assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
-            ("kiln-harness-tuner-kiln-api", user)
+            ("kiln-harness-tuner-api", user)
         ]
 
     def test_the_config_folders_from_the_environment(
@@ -468,14 +469,14 @@ class TestUserSkillClashes:
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
         monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path / "oc"))
         first = write_skill(tmp_path / "xdg/opencode/skills/kiln-harness-tuner-memory")
-        second = write_skill(tmp_path / "oc/skill/kiln-harness-tuner-kiln-api")
+        second = write_skill(tmp_path / "oc/skill/kiln-harness-tuner-api")
         # Not read: XDG_CONFIG_HOME moves the config folder.
         write_skill(
             agent_cli_homes / ".config/opencode/skills/kiln-harness-tuner-memory"
         )
         assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
             ("kiln-harness-tuner-memory", first),
-            ("kiln-harness-tuner-kiln-api", second),
+            ("kiln-harness-tuner-api", second),
         ]
 
     def test_a_folder_above_the_agents_folder(self, tmp_path):
@@ -483,11 +484,9 @@ class TestUserSkillClashes:
         user = write_skill(
             tmp_path / "state" / ".opencode" / "skills" / "kiln-harness-tuner-memory"
         )
-        other = write_skill(
-            tmp_path / ".claude" / "skills" / "kiln-harness-tuner-kiln-api"
-        )
+        other = write_skill(tmp_path / ".claude" / "skills" / "kiln-harness-tuner-api")
         assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
-            ("kiln-harness-tuner-kiln-api", other),
+            ("kiln-harness-tuner-api", other),
             ("kiln-harness-tuner-memory", user),
         ]
 
@@ -508,17 +507,40 @@ class TestUserSkillClashes:
             agent_cli_homes / ".agents/skills/kiln-harness-tuner-memory"
         )
         config = write_skill(
-            agent_cli_homes / ".config/opencode/skills/kiln-harness-tuner-kiln-api"
+            agent_cli_homes / ".config/opencode/skills/kiln-harness-tuner-api"
         )
         monkeypatch.setenv("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "1")
         assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
             ("kiln-harness-tuner-memory", agents),
-            ("kiln-harness-tuner-kiln-api", config),
+            ("kiln-harness-tuner-api", config),
         ]
         monkeypatch.setenv("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true")
         assert user_skill_clashes(skills, agents_dir(tmp_path)) == [
-            ("kiln-harness-tuner-kiln-api", config)
+            ("kiln-harness-tuner-api", config)
         ]
+
+    async def test_the_real_skills_do_not_clash_with_their_former_names(
+        self, tmp_path, agent_cli_homes
+    ):
+        """The reason for the prefix: a user skill with the former name of a
+        run skill does not stop the run. A user skill with a name now still
+        does."""
+        installed = install_for_run("opencode", tmp_path / "state" / "agents", "0.1.0")
+        assert installed == agents_dir(tmp_path)
+        skills = installed / ".agents" / "skills"
+        for old in FORMER_SKILL_NAMES:
+            for where in (".claude/skills", ".config/opencode/skills"):
+                write_skill(agent_cli_homes / where / old)
+        assert user_skill_clashes(skills, installed) == []
+        dispatcher, runner = make(tmp_path, [ok_proc(opencode_events(CLI_CHECK_WORD))])
+        await dispatcher.check_cli("opencode run")
+        assert len(runner.calls) == 1
+
+        new = FORMER_SKILL_NAMES["memory"]
+        user = write_skill(agent_cli_homes / ".claude/skills" / new)
+        assert user_skill_clashes(skills, installed) == [(new, user)]
+        with pytest.raises(PreflightError, match="harness-tuner-install-agents"):
+            await dispatcher.check_cli("opencode run")
 
     async def test_the_start_up_check_refuses_a_clash(self, tmp_path, agent_cli_homes):
         self.run_skills(tmp_path)

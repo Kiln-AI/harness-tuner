@@ -30,6 +30,10 @@ from kiln_harness_tuner.install_agents import (
 )
 
 VERSION = "9.9.9"
+# One agent CLI for each distinct skills folder: codex and opencode share one.
+ONE_CLI_PER_LAYOUT = list(
+    {layout.skills: cli for cli, layout in AGENT_CLIS.items()}.values()
+)
 
 
 def _package_files_at(monkeypatch, root: Path) -> None:
@@ -164,7 +168,7 @@ def test_a_run_installs_the_skills_and_instructions_per_version(
 def test_the_real_package_installs_without_the_mcp_config(tmp_path):
     folder = install_for_run("claude", tmp_path / "agents", VERSION)
     assert (
-        folder / ".claude" / "skills" / "kiln-harness-tuner-kiln-api" / "SKILL.md"
+        folder / ".claude" / "skills" / "kiln-harness-tuner-api" / "SKILL.md"
     ).is_file()
     assert (folder / "CLAUDE.md").read_bytes() == (
         source_dir() / "AGENTS.md"
@@ -174,7 +178,7 @@ def test_the_real_package_installs_without_the_mcp_config(tmp_path):
     assert not any("__pycache__" in p.parts for p in folder.rglob("*"))
 
 
-@pytest.mark.parametrize("agent_cli", list(AGENT_CLIS))
+@pytest.mark.parametrize("agent_cli", ONE_CLI_PER_LAYOUT)
 def test_a_run_folder_keeps_no_skill_under_a_former_name(tmp_path, agent_cli):
     """A run folder of the same version that an older build filled, with the
     skills under their former names, is replaced as a whole."""
@@ -187,7 +191,6 @@ def test_a_run_folder_keeps_no_skill_under_a_former_name(tmp_path, agent_cli):
     names = {p.name for p in skills.iterdir()}
     assert names.isdisjoint(FORMER_SKILL_NAMES)
     assert names >= set(FORMER_SKILL_NAMES.values())
-    assert all(name.startswith("kiln-harness-tuner-") for name in names)
 
 
 def test_the_former_names_are_not_skills_of_the_package():
@@ -493,11 +496,60 @@ def test_the_command_names_skills_of_a_former_name_and_keeps_them(tmp_path, caps
     note = lines[-1]
     assert note.startswith("note: ") and "remove them" in note
     assert note.count(str(old[0])) == 1 and note.count(str(old[1])) == 1
+    # Neither has the tuner's front matter: neither is marked as a copy.
+    assert "(earlier install)" not in note
+
+
+@pytest.mark.parametrize(
+    ("agent_cli", "where"),
+    [
+        # OpenCode also reads `.claude/skills`.
+        ("opencode", ".claude/skills/memory"),
+        # An earlier install can have used another layout.
+        ("claude", ".agents/skills/kiln-api"),
+    ],
+)
+def test_the_note_looks_in_every_layout(tmp_path, capsys, agent_cli, where):
+    """The note looks in each distinct skills folder of `AGENT_CLIS`,
+    whatever `--agent-cli` is."""
+    dest = tmp_path / "dest"
+    folder = dest / where
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text("mine\n")
+    assert main(["--agent-cli", agent_cli, "--dest", str(dest)]) == 0
+    (note,) = [line for line in capsys.readouterr().out.splitlines() if "note:" in line]
+    assert note.count(str(folder)) == 1
+
+
+def test_the_note_marks_a_copy_from_an_earlier_install(tmp_path, capsys):
+    """A folder whose SKILL.md has the old name and the description of the
+    tuner's skill is marked as a probable copy. The user's own skill of that
+    name is not."""
+    dest = tmp_path / "dest"
+    copy = dest / ".claude" / "skills" / "memory"
+    copy.mkdir(parents=True)
+    packaged = source_dir() / "skills" / "kiln-harness-tuner-memory" / "SKILL.md"
+    text = packaged.read_text().replace(
+        "name: kiln-harness-tuner-memory", "name: memory", 1
+    )
+    (copy / "SKILL.md").write_text(text)
+    mine = dest / ".claude" / "skills" / "kiln-api"
+    mine.mkdir(parents=True)
+    (mine / "SKILL.md").write_text("---\nname: kiln-api\ndescription: mine\n---\n")
+    assert main(["--agent-cli", "claude", "--dest", str(dest)]) == 0
+    note = capsys.readouterr().out.splitlines()[-1]
+    assert f"{copy} (earlier install)" in note
+    assert f"{mine} (earlier install)" not in note and str(mine) in note
+    assert "probably a copy from an earlier install" in note
+    assert (copy / "SKILL.md").read_text() == text  # still not changed
 
 
 def test_the_command_has_no_note_without_a_former_name(tmp_path, capsys):
     dest = tmp_path / "dest"
     (dest / ".claude" / "skills" / "mine").mkdir(parents=True)
+    # A folder of a former name with no SKILL.md is not a skill: not named.
+    (dest / ".claude" / "skills" / "memory").mkdir(parents=True)
+    (dest / ".agents" / "skills" / "kiln-api" / "references").mkdir(parents=True)
     assert main(["--agent-cli", "claude", "--dest", str(dest)]) == 0
     assert "note:" not in capsys.readouterr().out
 
