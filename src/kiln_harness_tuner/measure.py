@@ -549,6 +549,11 @@ class Candidate:
     # (a screening round) reads it.
     min_guards: int = 0
     min_guards_max_items: int = 0
+    # The metrics that the arm's lever leaves out of a run's usage
+    # (`kiln_harness_tuner.unmeasured`), each with its note: "latency_ms"
+    # and "cost_usd" for an arm that adds or replaces a RAG tool. The
+    # measurement keeps no number for them, and its line gives the note.
+    unmeasured: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -977,6 +982,7 @@ async def _measure(
             parent_latency={} if cand.parent_rc_id != spec.reference_rc_id else None,
             parent_cost={} if cand.parent_rc_id != spec.reference_rc_id else None,
         )
+        ev.unmeasured.update(cand.unmeasured)
         state = _State(cand=cand, ev=ev, hold_key=(call, len(states)))
         if ctx.analyzer.rc_guard is not None:
             try:
@@ -1220,6 +1226,9 @@ async def _measure(
                     ),
                     ("cost_usd", "cost", no_cost, ev.cost, ev.parent_cost),
                 ):
+                    if metric in s.cand.unmeasured:
+                        # The lever leaves this metric out: no number.
+                        own_values.clear()
                     if s.cand.rc_id in withheld_rcs:
                         own_values.clear()
                         ev.unmeasured[metric] = not_measured_note(

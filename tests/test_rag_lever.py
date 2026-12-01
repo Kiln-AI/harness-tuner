@@ -1151,3 +1151,52 @@ def test_the_rag_section_follows_fix_elsewhere_in_the_report(tmp_path):
     assert fix < rag
     for heading in (FIX_ELSEWHERE_APPENDIX_HEADING, RAG_APPENDIX_HEADING):
         assert heading.startswith("## ") and heading.endswith("(code-computed)")
+
+
+async def _timed_rag_arm(tmp_path, *, rag: bool):
+    """A quality arm that is timed because it moves the model (a swap),
+    measured with or without the RAG flag. Every drive of `rc_new` is cheaper
+    and faster than the baseline's."""
+    from test_orchestrator import seed_active_eval, seed_baseline, seed_issue
+    from test_speed_objective import _seed_rows
+    from test_sub_agents import BASE_PROMPT, _attaches, _project, _run
+
+    from kiln_harness_tuner.items import _measure_arm
+
+    ctx = make_ctx()
+    ctx.target = ctx.target.model_copy(update={"project_path": str(_project(tmp_path))})
+    kiln = ctx.kiln
+    seed_baseline(kiln)
+    seed_active_eval(kiln)
+    seed_issue(kiln)
+    _seed_rows(kiln, "rc_base", [0.0] + [1.0] * 7, stored=True)
+    _seed_rows(kiln, "rc_new", [1.0] * 8)
+    kiln.run_configs = [
+        _attaches("rc_base", BASE_PROMPT, model_provider_name="openai", model_name="m"),
+        _attaches("rc_new", BASE_PROMPT, model_provider_name="openai", model_name="m2"),
+    ]
+
+    def drive(body):
+        if body["task_run_config_id"] == "rc_new":
+            return _run(cost=0.001, latency=100)
+        return _run(cost=0.01, latency=1000)
+
+    kiln.run_handler = drive
+    return await _measure_arm(
+        ctx, fix_item(), "rc_new", "rc_base", BaselineRef(rc_id="rc_base"), rag=rag
+    )
+
+
+async def test_a_rag_arm_has_no_cost_or_latency_on_its_measurement_line(tmp_path):
+    """Kiln counts neither the embedding call nor the time of a search. A
+    timed arm that adds a RAG tool showed `latency 0.68× · cost 0.53×` on
+    its measurement line, and the record kept it beside the line that says
+    both are not measured."""
+    timed = await _timed_rag_arm(tmp_path / "a", rag=False)
+    assert timed.cost is not None and "cost 0.10×" in timed.line
+
+    measured = await _timed_rag_arm(tmp_path / "b", rag=True)
+    assert measured.latency is None and measured.cost is None
+    assert "latency 0" not in measured.line and "cost 0" not in measured.line
+    assert "cost and latency not measured: Kiln does not count" in measured.line
+    assert "the arm adds or replaces a RAG tool" in measured.line

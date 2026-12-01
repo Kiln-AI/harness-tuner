@@ -1006,6 +1006,10 @@ SUB_AGENT_NOT_MEASURED_NOTE = (
     " of each sub-agent call: with no cost on a row, the cost is not"
     " measured either"
 )
+# The note for an arm that adds or replaces a RAG tool: Kiln counts neither
+# the embedding call nor the time of a search (`unmeasured.RAG`). The same
+# text goes on the measurement line and in the analysis input.
+RAG_NOT_MEASURED_NOTE = f"{unmeasured.RAG.line}: the arm adds or replaces a RAG tool"
 
 
 async def _sub_agent_tools(ctx: Ctx, rc_id: str) -> tuple[str, ...]:
@@ -1275,7 +1279,13 @@ async def _execute_plan_item(
     # that completes IS the train measurement: the analysis below reads its stored rows.
     efficiency = is_efficiency(ctx.objective)
     measurement = await _measure_arm(
-        ctx, item, rc_id, parent_rc_id, baseline, keep=keep is not None
+        ctx,
+        item,
+        rc_id,
+        parent_rc_id,
+        baseline,
+        keep=keep is not None,
+        rag=rag is not None,
     )
     # The plan's named items graded on the rows just judged, and the fix
     # check (`kiln_harness_tuner.predictions`): caution on the record, for
@@ -1414,9 +1424,8 @@ async def _execute_plan_item(
         bundle.latency = bundle.cost = None
         for row in bundle.per_eval:
             row.latency = row.cost = None
-        measurement_notes.append(
-            f"{unmeasured.RAG.line}: the arm adds or replaces a RAG tool"
-        )
+        if RAG_NOT_MEASURED_NOTE not in measurement_notes:
+            measurement_notes.append(RAG_NOT_MEASURED_NOTE)
 
     # `successful` is the ticket into the val gate, and the code
     # rule is its floor — the analyzer keeps its interpretation and may veto,
@@ -2774,6 +2783,7 @@ async def _measure_arm(
     baseline: BaselineRef,
     *,
     keep: bool = False,
+    rag: bool = False,
 ) -> Measured:
     """The arm through the engine: every item of its targeted evals' train
     split, the objective's rules merged with the planner's for this arm.
@@ -2783,7 +2793,9 @@ async def _measure_arm(
     quality any other
     arm is not timed: no reference or parent re-drives. Its
     latency and cost stay visible from the stored eval runs (each row's
-    passive `latency` and `cost`)."""
+    passive `latency` and `cost`). An arm that adds or replaces a RAG tool
+    (`rag`) gets no latency and no cost: a run leaves out each search
+    (`unmeasured.RAG`), so the measurement line gives the note instead."""
     from kiln_harness_tuner.viability import screen_seed
 
     swap = await _is_model_swap(ctx, parent_rc_id, rc_id)
@@ -2835,6 +2847,14 @@ async def _measure_arm(
                 parent_rc_id=parent_rc_id,
                 max_usd=item.max_usd,
                 budget_reason=item.budget_reason,
+                unmeasured=(
+                    {
+                        "latency_ms": RAG_NOT_MEASURED_NOTE,
+                        "cost_usd": RAG_NOT_MEASURED_NOTE,
+                    }
+                    if rag
+                    else {}
+                ),
             )
         ],
         spec,
