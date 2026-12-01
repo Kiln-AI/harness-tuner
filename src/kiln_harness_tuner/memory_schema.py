@@ -889,8 +889,11 @@ _EXP_TECHNIQUE_RE = re.compile(
 # it. `record_verdict` removes a `(technique)` from the analyzer's row
 # (`verdict_overview`), so a verdict never has this shape.
 _EXP_OPENING_RE = re.compile(rf"^{re.escape(EXP_LABEL_LEAD)}\S+ \(")
+# A `(technique)` right after the label of an analyzer's row, with or
+# without the colon after it: `EXP <id> (prompt): tag` and
+# `EXP <id> (prompt) tag` both have the opening's shape.
 _EXP_VERDICT_TECHNIQUE_RE = re.compile(
-    rf"^(?P<label>{re.escape(EXP_LABEL_LEAD)}\S+) \([^)]*\)(?=:)"
+    rf"^(?P<label>{re.escape(EXP_LABEL_LEAD)}\S+?):? \([^)]*\):?"
 )
 MERGE_TECHNIQUE = "merge"
 # A merge opening's ingredient line: `- ingredient: <memory id> (rc <rc id>)`.
@@ -952,8 +955,9 @@ def experiment_state(overview: str) -> ExperimentState:
 def verdict_overview(overview: str) -> str:
     """The analyzer's overview with no `(technique)` after its label. The verdict "keeps
     the label and drops the technique", and code makes it so: the opening's shape with
-    no suffix reads UNKNOWN."""
-    return _EXP_VERDICT_TECHNIQUE_RE.sub(r"\g<label>", overview, count=1)
+    no suffix reads UNKNOWN. The label then ends with a colon, also when the
+    analyzer wrote no colon after the technique."""
+    return _EXP_VERDICT_TECHNIQUE_RE.sub(r"\g<label>:", overview, count=1)
 
 
 def _strip_stamps(overview: str) -> str:
