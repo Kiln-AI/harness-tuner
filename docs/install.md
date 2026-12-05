@@ -277,7 +277,7 @@ What next?
 The explanation names the HTTP status, or says `returned an unexpected
 answer` for a 200 that isn't `"pong"`.
 
-**Kiln is new enough.** Kiln has no version endpoint, so the CLI reads Kiln's
+**Kiln is new enough.** The CLI reads Kiln's
 API list once (`GET /openapi.json`) and checks that three APIs the loop calls
 are there: the memory API, the eval-job API and run-config provenance. When any
 is missing:
@@ -308,12 +308,13 @@ can, the title reads `This Kiln is too old for the tuner`.
 ✓ Kiln      1.3.0 at http://localhost:8757
 ```
 
-Without a version to show, it reads `running at http://localhost:8757`. When
-the API list can't be read at all, the check can't tell the version, so it
+The CLI reads the Desktop release from the MCP handshake at `POST /mcp`.
+If the handshake is unavailable or returns no known version, the step says `running at http://localhost:8757`. When
+the API list can't be read, the CLI
 warns and goes on, and a later call to a missing API fails with its own error:
 
 ```
-! Couldn't read Kiln's API list, so its version wasn't checked.
+! Couldn't read Kiln's API list, so its required APIs weren't checked.
 ```
 
 **Not guided** (CI, a script, a pipe, another agent, or `--no-interaction`),

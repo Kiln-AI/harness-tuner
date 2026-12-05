@@ -446,7 +446,12 @@ def dry_preflight(
             expect=1,
             timeout=RUN_TIMEOUT_SECS,
         )
-    writes = [request for request in kiln.requests if not request.startswith("GET ")]
+    # The optional MCP handshake is a read even though it uses POST.
+    writes = [
+        request
+        for request in kiln.requests
+        if not request.startswith("GET ") and request != "POST /mcp initialize"
+    ]
     runs = dry.state / "runs"
     if f"files in {runs}/" not in proc.stdout:
         fail(check("start line"), f"no run folder under {runs}/\n{output_of(proc)}")

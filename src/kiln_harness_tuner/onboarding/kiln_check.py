@@ -1,13 +1,13 @@
 """The first start-up check: Kiln answers, and it has the APIs the tuner needs.
 
-Kiln has no version endpoint, so "new enough" is read from its OpenAPI
-document: each API the tuner needs is a path or a schema field there.
+The MCP handshake reports the Desktop release. The OpenAPI document lists
+the paths and schema fields that the tuner needs to run.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from kiln_harness_tuner.analysis import KilnApi
 from kiln_harness_tuner.kiln import KilnAPIError, KilnError, KilnTransportError
@@ -23,7 +23,7 @@ PING_TIMEOUT_SECS = 5.0
 OPENAPI_TIMEOUT_SECS = 10.0
 
 UNREADABLE_API_LIST_WARNING = (
-    "Couldn't read Kiln's API list, so its version wasn't checked."
+    "Couldn't read Kiln's API list, so its required APIs weren't checked."
 )
 DOWNLOAD_ACTION = Action(
     "d", "Open the download page", ActionKind.OPEN, url=kiln_urls.KILN_DOWNLOAD_URL
@@ -88,12 +88,8 @@ def missing_apis(openapi: dict[str, Any]) -> list[str]:
     return [api.label for api in REQUIRED_APIS if not _is_present(api, openapi)]
 
 
-def _version(openapi: dict[str, Any]) -> str | None:
-    # Packaged Kiln builds can report `unknown`, which says nothing.
-    version = _dict_at(openapi, "info").get("version")
-    if not isinstance(version, str) or version.strip().lower() in ("", "unknown"):
-        return None
-    return version.strip()
+class OnboardingKiln(KilnApi, Protocol):
+    async def desktop_version(self) -> str | None: ...
 
 
 def _not_running(host: str) -> Problem:
@@ -147,7 +143,7 @@ def _too_old(host: str, version: str | None, missing: list[str]) -> Problem:
     )
 
 
-async def check_kiln(kiln: KilnApi, host: str) -> KilnCheck:
+async def check_kiln(kiln: OnboardingKiln, host: str) -> KilnCheck:
     """Ping Kiln once, then check its API list for `REQUIRED_APIS`. An API
     list that can't be read is a warning, not a problem: a later call to a
     missing API fails with its own error."""
@@ -168,9 +164,9 @@ async def check_kiln(kiln: KilnApi, host: str) -> KilnCheck:
         )
     except KilnError:
         openapi = None
+    version = await kiln.desktop_version()
     if not isinstance(openapi, dict):
-        return KilnCheck(warning=UNREADABLE_API_LIST_WARNING)
-    version = _version(openapi)
+        return KilnCheck(warning=UNREADABLE_API_LIST_WARNING, version=version)
     missing = missing_apis(openapi)
     if missing:
         return KilnCheck(problem=_too_old(host, version, missing), version=version)

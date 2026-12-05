@@ -205,7 +205,18 @@ class FakeKiln:
                 self._record()
                 self._send(405, {"detail": "the fake Kiln answers GET only"})
 
-            do_POST = do_PUT = do_PATCH = do_DELETE = _refuse  # noqa: N815
+            def do_POST(self) -> None:  # noqa: N802
+                if self.path == "/mcp":
+                    body = json.loads(
+                        self.rfile.read(int(self.headers["Content-Length"]))
+                    )
+                    with fake._lock:
+                        fake.requests.append(f"POST /mcp {body['method']}")
+                    self._send(404, {"detail": "Not Found"})
+                    return
+                self._refuse()
+
+            do_PUT = do_PATCH = do_DELETE = _refuse  # noqa: N815
 
             def log_message(self, *_args: object) -> None:
                 """Quiet: the requests are kept in `fake.requests`."""

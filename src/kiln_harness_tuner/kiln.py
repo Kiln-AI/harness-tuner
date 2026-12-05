@@ -195,6 +195,31 @@ class KilnClient:
                 method, url_path, response.status_code, _parse_body(response)
             )
 
+    async def desktop_version(self) -> str | None:
+        """Read the Desktop release from MCP. Older apps can lack this endpoint."""
+        from mcp import ClientSession
+
+        try:
+            from mcp.client.streamable_http import streamable_http_client
+        except ImportError:  # Older supported MCP 1.x releases.
+            from mcp.client.streamable_http import (
+                streamablehttp_client as streamable_http_client,
+            )
+
+        try:
+            async with (
+                asyncio.timeout(3),
+                streamable_http_client(f"{self.kiln_host}/mcp") as (reader, writer, _),
+                ClientSession(reader, writer) as session,
+            ):
+                server = (await session.initialize()).serverInfo
+                version = server.version.strip()
+                if server.name == "kiln" and version and version.lower() != "unknown":
+                    return version
+        except (ExceptionGroup, TimeoutError, httpx.HTTPError):
+            pass
+        return None
+
     async def aclose(self) -> None:
         await self._client.aclose()
 

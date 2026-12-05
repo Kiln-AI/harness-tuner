@@ -3,6 +3,7 @@ needs. Through `check_kiln` directly, and through `prepare_start` for the
 prompt and the exit paths."""
 
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -28,7 +29,7 @@ from onboarding_fakes import (
 
 from kiln_harness_tuner import __version__
 from kiln_harness_tuner.cli import build_parser, load_model_policy
-from kiln_harness_tuner.kiln import KilnAPIError, KilnTransportError
+from kiln_harness_tuner.kiln import KilnAPIError, KilnClient, KilnTransportError
 from kiln_harness_tuner.onboarding.errors import OnboardingError, OnboardingStopped
 from kiln_harness_tuner.onboarding.flow import kiln_runner, prepare_start
 from kiln_harness_tuner.onboarding.kiln_check import (
@@ -95,7 +96,8 @@ def refused() -> KilnTransportError:
 
 
 def test_a_running_new_kiln_passes_with_its_step_line():
-    kiln = make_kiln()
+    kiln = make_kiln(api=openapi(version="1.3.0"))
+    kiln.version = "1.3.1"
     terminal = ScriptedTerminal()
     start(kiln, terminal)
     assert terminal.welcomes == [
@@ -106,17 +108,18 @@ def test_a_running_new_kiln_passes_with_its_step_line():
             " prompt, model, tools, skills and settings around it.",
         )
     ]
-    assert terminal.steps[0] == ("ok", "Kiln", "1.0.3 at http://localhost:8757")
+    assert terminal.steps[0] == ("ok", "Kiln", "1.3.1 at http://localhost:8757")
     assert terminal.busy_texts[0] == "Checking Kiln at http://localhost:8757…"
     assert terminal.blocks == [] and terminal.err == []
     assert terminal.questions == [ADVANCED_PROMPT, START_PROMPT]
     assert check_paths(kiln) == ["/ping", "/openapi.json"]
 
 
-@pytest.mark.parametrize("version", ["unknown", " Unknown ", "", None, 3])
-def test_the_step_line_leaves_out_a_version_that_says_nothing(version):
+def test_the_step_line_leaves_out_an_unavailable_desktop_version():
     terminal = ScriptedTerminal()
-    start(make_kiln(api=openapi(version=version)), terminal)
+    kiln = make_kiln()
+    kiln.version = None
+    start(kiln, terminal)
     assert terminal.steps[0] == ("ok", "Kiln", "running at http://localhost:8757")
 
 
@@ -284,9 +287,9 @@ async def test_too_old_kiln_names_only_the_api_it_lacks():
     )
 
 
-@pytest.mark.parametrize("version", ["unknown", " Unknown ", "", None, 3])
-async def test_too_old_kiln_leaves_out_a_version_that_says_nothing(version):
-    kiln = make_kiln(api=openapi(version=version, eval_jobs=False))
+async def test_too_old_kiln_leaves_out_an_unavailable_desktop_version():
+    kiln = make_kiln(api=openapi(eval_jobs=False))
+    kiln.version = None
     result = await check_kiln(kiln, HOST)
     assert result.problem is not None
     assert result.problem.title == "This Kiln is too old for the tuner"
@@ -336,9 +339,9 @@ def test_the_unreadable_api_list_warning_follows_the_step_and_the_start_goes_on(
     kiln = make_kiln(api="not json at all")
     terminal = ScriptedTerminal()
     start(kiln, terminal)
-    assert terminal.steps[0] == ("ok", "Kiln", "running at http://localhost:8757")
+    assert terminal.steps[0] == ("ok", "Kiln", "1.0.3 at http://localhost:8757")
     assert terminal.err == [
-        "Couldn't read Kiln's API list, so its version wasn't checked."
+        "Couldn't read Kiln's API list, so its required APIs weren't checked."
     ]
     assert terminal.blocks == []
     assert terminal.questions == [ADVANCED_PROMPT, START_PROMPT]
@@ -354,10 +357,10 @@ def test_with_no_terminal_the_start_is_plain(capsys):
         runner=runner_for(make_kiln(api="not json")),
     )
     captured = capsys.readouterr()
-    assert captured.out.splitlines()[0] == "Kiln      running at http://localhost:8757"
+    assert captured.out.splitlines()[0] == "Kiln      1.0.3 at http://localhost:8757"
     assert captured.err == (
         "kiln-harness-tuner: Couldn't read Kiln's API list,"
-        " so its version wasn't checked.\n"
+        " so its required APIs weren't checked.\n"
     )
 
 
@@ -405,3 +408,45 @@ def test_kiln_runner_runs_on_a_fresh_client_for_the_host():
         assert run(ping) == "pong"
         assert run(ping) == "pong"
     assert route.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "name,version,expected",
+    [
+        ("kiln", "1.3.1", "1.3.1"),
+        ("kiln", " Unknown ", None),
+        ("other", "1.3.1", None),
+    ],
+)
+async def test_desktop_version_from_mcp(name, version, expected):
+    def handshake(request):
+        message = json.loads(request.content)
+        if message["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        assert message["method"] == "initialize"
+        response = {
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {},
+                "serverInfo": {"name": name, "version": version},
+            },
+        }
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text=f"event: message\ndata: {json.dumps(response)}\n\n",
+        )
+
+    async with KilnClient("http://kiln.test:9123") as kiln:
+        with respx.mock:
+            respx.post("http://kiln.test:9123/mcp").mock(side_effect=handshake)
+            assert await kiln.desktop_version() == expected
+
+
+async def test_desktop_version_without_mcp():
+    async with KilnClient(HOST) as kiln:
+        with respx.mock:
+            respx.post(f"{HOST}/mcp").mock(return_value=httpx.Response(404))
+            assert await kiln.desktop_version() is None
